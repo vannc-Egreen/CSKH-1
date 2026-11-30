@@ -403,7 +403,7 @@ body.ro .rochip{display:inline-flex}
         <span class="rochip" id="tRO" title="Chức danh chỉ được xem — mọi nút ghi đã bị ẩn và server cũng từ chối lệnh ghi">👁 CHỈ XEM</span>
       </div>
       <span id="smartgenMenu"></span>
-      <button class="tbtn" onclick="reloadAll({fresh:true, withQlvt:true}).then(()=>renderCurrent())" title="Đồng bộ 2 chiều thủ công với Google Sheet — bỏ qua cache, lấy đúng bản mới nhất">↻ Đồng bộ</button>
+      <button class="tbtn" onclick="dongBoTatCa_()" title="Đồng bộ 2 chiều thủ công với Google Sheet (kèm đọc lại file Chốt số điện để điền Chỉ số công tơ) — bỏ qua cache, lấy đúng bản mới nhất">↻ Đồng bộ</button>
       <button class="tbtn" onclick="doLogout()">Đăng xuất</button>
     </div>
   </div>
@@ -8641,7 +8641,10 @@ function buildMonthlyModel_(){
       code, row, master: mr,
       region: mr ? regionOf(mr) : '—',
       type:   mr ? typeOf(mr)   : '—',
-      unit:   mr ? String(mr._byLetter[COL.DONVI]||'').trim() : '',
+      /* PHẢI qua canonUnit_ — chip "Đơn vị" ở bộ lọc tổng được dựng từ canonUnit_, còn applyMonthlyFilters_ so bằng ===.
+       * Sheet 1 gõ tay ("DBC tổng" / "DBC Tổng" / thừa khoảng trắng) mà so chuỗi gốc thì máy có cách viết lệch
+       * chip biến mất khỏi bảng khi lọc theo đơn vị — trong khi các trang khác (applyAnalysisFilters_) vẫn thấy. */
+      unit:   mr ? canonUnit_(mr._byLetter[COL.DONVI]) : '',
       farm:   mr ? String(mr._byLetter[COL.TRAI]||'').trim()  : '',
       designHr: hHrTk ? num2_(row[hHrTk]) : null,
       designKw: hKwTk ? num2_(row[hKwTk]) : null,
@@ -8959,8 +8962,35 @@ function monthlySectionHtml_(){
 
     ${meterMismatchCardHtml_(mismatch)}
     ${trend.flagged.map(monthlyTrendCardHtml_).join('')}
+    ${monthlyMatchNoticeHtml_(model)}
     ${monthlyDetailTableHtml_(months, machines, sel)}
   `;
+}
+
+/* MÁY "BIẾN MẤT" KHỎI BẢNG CHI TIẾT — nói thẳng lý do thay vì im lặng.
+ * Hai nguyên nhân thật đã gặp:
+ *   · máy có ở Sheet 1 (qua bộ lọc) nhưng Sheet 9 KHÔNG có dòng mang đúng mã đó (vừa đổi mã máy, vừa thêm máy) → không có chỗ
+ *     để điền Chỉ số công tơ, cũng không hiện ở bảng;
+ *   · Sheet 9 có dòng mã LẠ (không còn ở Sheet 1, vd. mã cũ trước khi đổi) → không tra được Đơn vị / Khu vực nên mọi bộ lọc
+ *     đều loại nó. */
+function monthlyMatchNoticeHtml_(model){
+  const have = new Set(model.machines.map(x => normCode_(x.code)));
+  const miss = applyAnalysisFilters_(S.master.rows || [])
+    .map(r => String(r._byLetter.B || '').trim()).filter(c => c && !have.has(normCode_(c)));
+  const orphan = model.machines.filter(x => !x.master).map(x => x.code);
+  if (!miss.length && !orphan.length) return '';
+  const chips = a => a.slice(0, 12).map(c => `<b>${esc(c)}</b>`).join(', ') + (a.length > 12 ? ' …' : '');
+  return `
+    <div class="card" style="background:#fffbeb;border-left:4px solid var(--amb)">
+      <div style="padding:14px 16px;font-size:11px;color:#78350f;line-height:1.75">
+        <b>Có máy không khớp giữa Sheet 1 và Sheet 9 — bảng "Chi tiết theo máy" đang thiếu các máy này:</b><br>
+        ${miss.length ? `· <b>${miss.length} máy có ở Sheet 1 (đúng bộ lọc đang chọn) nhưng Sheet 9 chưa có dòng mang mã đó:</b> ${chips(miss)}.
+          Bấm <b>↻ Tính lại từ Sheet 5</b> để tạo dòng; nếu vẫn thiếu thì mã máy ở Sheet 5 / Sheet 9 đang khác Sheet 1.<br>` : ''}
+        ${orphan.length ? `· <b>${orphan.length} dòng ở Sheet 9 mang mã không còn ở Sheet 1:</b> ${chips(orphan)}.
+          Thường là mã cũ trước khi đổi mã máy — sửa ô "Mã máy" của dòng đó ở Sheet 9 thành mã mới (hoặc xoá dòng cũ nếu đã có dòng mới), rồi bấm <b>↻ Đồng bộ</b>.` : ''}
+      </div>
+      ${miss.length ? `<div style="padding:0 16px 14px"><button class="btn bg-g sm" onclick="rebuildMonthly()">↻ Tính lại từ Sheet 5</button></div>` : ''}
+    </div>`;
 }
 
 /* Số ngày của 1 tháng theo nhãn "MM/yyyy" — dùng để quy tổng giờ về giờ/máy/ngày */
@@ -9434,13 +9464,35 @@ function chotGlobalText_(){
   return p.join(' · ');
 }
 
+/* NÚT "↻ ĐỒNG BỘ" Ở ĐẦU TRANG. Trước đây nút này chỉ tải lại Sheet 1–9; số điện chốt chỉ được kéo về Sheet 9 khi
+ * (a) có người mở thẻ "Số điện chốt" VÀ lần đồng bộ trước đã quá 6 giờ, hoặc (b) trigger 6 giờ sáng — nên số vừa chốt
+ * trong ngày (T11: 08:24–09:35) không bao giờ tới cột "Chỉ số công tơ" dù đã bấm Đồng bộ. Nay: có quyền ghi thì đọc file
+ * chốt + điền Sheet 9 TRƯỚC (server bơm mốc phiên bản + xoá cache), rồi mới tải lại. Lỗi ở bước chốt không chặn việc tải lại. */
+async function dongBoTatCa_(){
+  if (S.perm && S.perm.editData){
+    try {
+      setStatus(true, 'Đang đọc file Chốt số điện…');
+      const d = await apiPost({ action:'chotsoSync' });
+      if (d && d.ok){
+        S.chot.loaded = false;
+        const nr = (d.noRow || []);
+        if (nr.length) toast('Chốt số điện: điền ' + d.changed + ' ô · ' + nr.length + ' máy KHÔNG có dòng ở Sheet 9 (' + nr.slice(0, 4).join(', ') + (nr.length > 4 ? '…' : '') + ') — xem cảnh báo ở Tổng kết hiệu quả tháng', 'err');
+        else if (d.noCol && d.noCol.length) toast('Chốt số điện: Sheet 9 chưa có cột tháng ' + d.noCol.join(', ') + ' — bấm "↻ Tính lại từ Sheet 5" để tạo cột', 'err');
+        else if (d.changed) toast('Chốt số điện: đã điền ' + d.changed + ' ô Chỉ số công tơ', 'ok');
+      } else toast('Chốt số điện: ' + ((d && d.error) || 'không đọc được file'), 'err');
+    } catch (e){ toast('Chốt số điện: ' + (e.message || e), 'err'); }
+  }
+  await reloadAll({ fresh:true, withQlvt:true });
+  renderCurrent();
+}
+
 async function chotSyncNow_(){
   if (!S.perm.editData){ toast('Chức danh hiện tại chỉ được xem', 'err'); return; }
   S.chot.loading = true; chotRender_();
   try {
     const d = await apiPost({ action:'chotsoSync' });
     if (!d || !d.ok) throw new Error((d && d.error) || 'Đồng bộ lỗi');
-    toast('Đã điền ' + d.changed + ' ô (ghi đè ' + d.overwritten + ') · ' + d.filled + ' máy-tháng có số chốt' + (d.noRow.length ? ' · ' + d.noRow.length + ' máy chưa có dòng ở Sheet 9' : ''), 'ok');
+    toast('Đã điền ' + d.changed + ' ô (ghi đè ' + d.overwritten + ') · ' + d.filled + ' máy-tháng có số chốt' + (d.noRow.length ? ' · ' + d.noRow.length + ' máy chưa có dòng ở Sheet 9: ' + d.noRow.slice(0, 6).join(', ') + (d.noRow.length > 6 ? '…' : '') : ''), 'ok');
   } catch (e){ toast(e.message || String(e), 'err'); }
   S.chot.loading = false; S.chot.loaded = false; chotLoad_(true);
 }
