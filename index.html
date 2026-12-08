@@ -791,6 +791,15 @@ function canonLoaiHinh_(raw){
   return s || 'Khác';
 }
 function typeOf(r){ return canonLoaiHinh_(r._byLetter?.[COL.LOAI]); }
+/* V799: máy đang hoạt động mà « Loại hình » không phải Thuê/Hợp tác/Bán/Tồn kho sẽ rơi khỏi Hiệu quả vận hành và Phân tích — phải nói ra. */
+function loaiLaHtml_(){
+  const bad = ((S.master && S.master.rows) || []).filter(r => statusKey(r)==='active' && !['Thuê','Hợp tác','Bán','Tồn kho'].includes(typeOf(r)));
+  if (!bad.length) return '';
+  return '<div style="margin:8px 0;padding:10px 12px;border-radius:8px;background:#fffbeb;border:1px solid #fcd34d;color:#92400e;font-size:12.5px;line-height:1.7">'
+    + '⚠ <b>' + bad.length + ' máy đang hoạt động nhưng không được tính ở đây</b> do ô « Loại hình » ghi sai: '
+    + bad.map(r => '<b>' + esc(r._byLetter?.B || '') + '</b> (' + esc(r._byLetter?.[COL.LOAI] || 'để trống') + ')').join(', ')
+    + '. Sửa thành Thuê / Hợp tác / Bán ở <a href="javascript:void(0)" onclick="nav(\'master\')">Danh sách máy</a> là máy tự vào lại.</div>';
+}
 function powerKw(r){ const n = Number(r._byLetter?.[COL.KW]); return isNaN(n)?0:n; }
 
 /* 7 lựa chọn dropdown Tháp lọc số 1 / số 2 (Sheet 2 cột H, I) */
@@ -2066,6 +2075,60 @@ function _domAt_(root, path){
   return cur || null;
 }
 
+/* V799 · LỖI « gõ 1 ký tự nhảy 2 ký tự » ở các ô tìm mã máy.
+ * Nguyên nhân: mỗi phím gõ là vẽ lại cả trang bằng innerHTML → ô đang gõ bị HUỶ rồi tạo mới. Bộ gõ tiếng Việt (Telex/VNI, bàn phím điện
+ * thoại) đang giữ chữ trong ô cũ bị đứt giữa chừng nên chốt chữ thêm một lần vào ô mới. Cách sửa: egFill_ thay mọi thứ xung quanh nhưng
+ * GIỮ NGUYÊN đúng nút DOM của ô đang gõ (và các khung bọc nó). Không gõ ô nào thì vẫn là innerHTML như cũ. */
+let EG_COMPOSING = null;
+document.addEventListener('compositionstart', e => { EG_COMPOSING = e.target; }, true);
+document.addEventListener('compositionend',   () => { EG_COMPOSING = null; }, true);
+function egFill_(root, html){
+  if (!root) return;
+  const act = document.activeElement;
+  const typing = act && act !== root && root.contains(act)
+    && (act.tagName === 'TEXTAREA' || (act.tagName === 'INPUT' && !/^(checkbox|radio|button|submit|reset|file|range|color)$/i.test(act.type)));
+  if (typing){
+    try { if (egFillKeep_(root, html, act)) return; } catch (e){ console.warn('egFill_', e); }
+  }
+  root.innerHTML = html;
+}
+function egSyncAttr_(from, to){
+  Array.prototype.slice.call(to.attributes).forEach(a => { if (!from.hasAttribute(a.name)) to.removeAttribute(a.name); });
+  Array.prototype.slice.call(from.attributes).forEach(a => { if (to.getAttribute(a.name) !== a.value) to.setAttribute(a.name, a.value); });
+}
+function egFillKeep_(root, html, act){
+  const next = root.cloneNode(false);
+  next.innerHTML = html;
+  let twin = null;
+  if (act.id) twin = Array.prototype.find.call(next.querySelectorAll('[id]'), n => n.id === act.id) || null;
+  else { const path = _domPath_(root, act); twin = path ? _domAt_(next, path) : null; }
+  if (!twin || twin.tagName !== act.tagName || twin.type !== act.type) return false;
+  /* chuỗi khung bọc của ô cũ và ô mới phải giống nhau về loại thẻ; khác thì vẽ lại bình thường */
+  const olds = [act], news = [twin];
+  while (olds[olds.length - 1] !== root){
+    const o = olds[olds.length - 1].parentNode, n = news[news.length - 1].parentNode;
+    if (!o || !n) return false;
+    olds.push(o); news.push(n);
+    if (o === root) break;
+    if (o.tagName !== n.tagName) return false;
+  }
+  if (news[news.length - 1] !== next) return false;
+  for (let i = olds.length - 1; i >= 1; i--){
+    const op = olds[i], np = news[i], oc = olds[i - 1], nc = news[i - 1];
+    if (op !== root) egSyncAttr_(np, op);
+    Array.prototype.slice.call(op.childNodes).forEach(c => { if (c !== oc) op.removeChild(c); });
+    let after = false;
+    Array.prototype.slice.call(np.childNodes).forEach(c => {
+      if (c === nc){ after = true; return; }
+      if (after) op.appendChild(c); else op.insertBefore(c, oc);
+    });
+  }
+  const hasVal = twin.hasAttribute('value'), want = twin.getAttribute('value');
+  egSyncAttr_(twin, act);
+  if (act.tagName === 'INPUT' && hasVal && EG_COMPOSING !== act && act.value !== want && act.type !== 'number') act.value = want;
+  return true;
+}
+
 function renderPage(p){
   const el = $('pg-'+p);
   const act = document.activeElement;
@@ -2077,7 +2140,7 @@ function renderPage(p){
 
   _renderPageInner_(p, el);
 
-  if (keep){
+  if (keep && !(document.activeElement === act && el.contains(act))){   // ô đang gõ còn nguyên thì đừng đụng con trỏ
     const node = keep.id ? $(keep.id) : (keep.path ? _domAt_(el, keep.path) : null);
     if (node && typeof node.focus === 'function'){
       node.focus();
@@ -2102,23 +2165,23 @@ function _renderPageInner_(p, el){
                             // để hai bảng tra không bao giờ ở hai trạng thái khác nhau
   _unitCanon = null;        // bảng gộp cách viết tên đơn vị hợp tác
   switch(p){
-    case 'dash':     el.innerHTML = viewDash(); afterDash(); break;
-    case 'alerts':   el.innerHTML = viewAlerts(); break;
-    case 'analysis': el.innerHTML = viewAnalysis(); afterAnalysis(); break;
-    case 'monthly':  el.innerHTML = viewMonthly();  afterMonthly();  break;
-    case 'report':   el.innerHTML = viewReport();   afterReport();   break;
-    case 'tracking': el.innerHTML = viewTracking(); break;
-    case 'filter':   el.innerHTML = viewFilter(); break;
-    case 'efficiency': el.innerHTML = viewEfficiency(); afterEfficiency(); break;
-    case 'master':   el.innerHTML = viewMaster(); afterMaster(); break;
-    case 'spec':     el.innerHTML = viewSpec(); break;
-    case 'stock':    el.innerHTML = viewStock(); break;
-    case 'matcost':  el.innerHTML = viewMatCost(); afterMatCost(); break;
-    case 'sim':      el.innerHTML = viewSim(); afterSim(); break;
-    case 'alarm':    el.innerHTML = viewAlarm(); afterAlarm(); break;
-    case 'vtcat':    el.innerHTML = viewVtCat(); break;
-    case 'users':    el.innerHTML = viewUsers(); break;
-    case 'zalo':     el.innerHTML = viewZalo(); ensureZalo_(); break;
+    case 'dash':     egFill_(el, viewDash()); afterDash(); break;
+    case 'alerts':   egFill_(el, viewAlerts()); break;
+    case 'analysis': egFill_(el, viewAnalysis()); afterAnalysis(); break;
+    case 'monthly':  egFill_(el, viewMonthly());  afterMonthly();  break;
+    case 'report':   egFill_(el, viewReport());   afterReport();   break;
+    case 'tracking': egFill_(el, viewTracking()); break;
+    case 'filter':   egFill_(el, viewFilter()); break;
+    case 'efficiency': egFill_(el, viewEfficiency()); afterEfficiency(); break;
+    case 'master':   egFill_(el, viewMaster()); afterMaster(); break;
+    case 'spec':     egFill_(el, viewSpec()); break;
+    case 'stock':    egFill_(el, viewStock()); break;
+    case 'matcost':  egFill_(el, viewMatCost()); afterMatCost(); break;
+    case 'sim':      egFill_(el, viewSim()); afterSim(); break;
+    case 'alarm':    egFill_(el, viewAlarm()); afterAlarm(); break;
+    case 'vtcat':    egFill_(el, viewVtCat()); break;
+    case 'users':    egFill_(el, viewUsers()); break;
+    case 'zalo':     egFill_(el, viewZalo()); ensureZalo_(); break;
   }
 }
 
@@ -3325,6 +3388,7 @@ function viewAnalysisBody_(){
       <h1>Phân tích tổng hợp</h1>
       <p>${filteredM.length}/${S.master.rows.length} máy theo bộ lọc · Tổng ${nfd_(totals.totalKwh)} kWh · ${nfd_(totals.totalHours)} h — <b>tháng ${esc(_ctx.month)}</b>${(()=>{ const u = filteredM.filter(r => { const g = regionOf(r); return g !== 'Miền Bắc' && g !== 'Miền Nam'; }).length; return u ? ' · <span style="color:#b45309">' + u + ' máy chưa rõ miền nên không nằm trong 2 cột của biểu đồ</span>' : ''; })()}</p>
       ${bangTinNgayDuLieu_()}
+      ${loaiLaHtml_()}
     </div>
 
     ${analysisFilterBarHtml_('an')}
@@ -4593,7 +4657,7 @@ async function dclShowDelete_(id, revert){
          <span><b>↩ Hoàn tác Sheet 1</b> về giá trị "cũ" của dòng này. Dùng khi dòng này là lệnh ghi nhầm
          (máy thực tế vẫn ở chỗ cũ). Bỏ chọn nếu Sheet 1 đang ĐÚNG và chỉ muốn bỏ dòng nhật ký.</span></label>`
     : (pv.isDc
-        ? `<div style="margin-top:10px;font-size:11.5px;color:var(--mu)">Dòng này do <b>Đổi máy / Thu hồi / Lắp đặt</b> tạo ra, kéo theo mốc bảo dưỡng, giờ máy, SIM… nên chỉ xoá được dòng nhật ký — Sheet 1 và các mốc giữ nguyên.</div>`
+        ? `<div style="margin-top:10px;font-size:11.5px;color:var(--mu)">Dòng này do <b>Đổi máy / Thu hồi / Lắp đặt</b> tạo ra: xoá ở đây chỉ bỏ dòng nhật ký. Muốn trả lại cả Sheet 1, mốc bảo dưỡng, giờ máy thì dùng <a href="#" onclick="dcuOpen();return false"><b>↩ Hoàn tác điều chuyển</b></a>.</div>`
         : `<div style="margin-top:10px;font-size:11.5px;color:var(--mu)">Máy này còn dòng điều chuyển SAU dòng này nên Sheet 1 giữ nguyên; các giá trị cũ/mới của dòng kề được nối lại cho liền mạch.</div>`);
   openOv(`
     <div class="mh"><div><h2>🗑 Xoá dòng điều chuyển</h2>
@@ -4716,6 +4780,7 @@ function masterMoveTabHtml_(){
   return `
     <div class="card">
       <div class="ch"><h3>Lịch sử điều chuyển · sheet "22. Lịch sử điều chuyển máy"</h3>
+        ${dclCanEdit_() ? '<button class="btn bg-b sm" onclick="dcuOpen()">↩ Hoàn tác điều chuyển</button>' : ''}
         <span class="b bmu">nạp lúc ${esc(S.transfers.at)}</span></div>
       <div class="cb" style="padding:8px 16px 0;font-size:11px;color:var(--mu);line-height:1.6">
         Mỗi dòng là một lần máy đổi đơn vị, đổi trại, đổi khu vực, đổi trạng thái hoặc đổi mã — ghi kèm số giờ ODO
@@ -7262,6 +7327,7 @@ function viewEfficiency(){
         Máy giữ nguyên tình trạng kém/không hiệu quả từ <b>${STREAK_ALERT_DAYS} ngày liên tiếp</b> trở lên
         vào diện <b>phải kiểm tra</b> và được nhắn Zalo cho KTV phụ trách —
         hiện có <b style="color:var(--red)">${nStreak} máy</b>.</span></p>
+      ${loaiLaHtml_()}
     </div>
 
     <div class="msf" style="flex-direction:column;align-items:stretch;gap:10px">
@@ -13931,13 +13997,13 @@ function qMinOvRedraw_(){
   qMinOvPull_();
   const el = $('mdl'); if (!el) return;
   const act = document.activeElement, pos = (act && act.id === 'moFind') ? act.selectionStart : null;
-  el.innerHTML = qMinOvHtml_();
+  egFill_(el, qMinOvHtml_());
   _mo.rows.forEach((r,i) => {
     if (r._mode === undefined) return;
     const m = $('mo_m_'+i), v = $('mo_v_'+i);
     if (m){ m.value = r._mode; if (v){ v.value = r._val; v.style.display = r._mode === 'rieng' ? '' : 'none'; } }
   });
-  if (pos !== null){ const n = $('moFind'); if (n){ n.focus(); try { n.setSelectionRange(pos,pos); } catch(e){} } }
+  if (pos !== null){ const n = $('moFind'); if (n && document.activeElement !== n){ n.focus(); try { n.setSelectionRange(pos,pos); } catch(e){} } }
 }
 function qMinOvSearch(v){ _mo.q = v; qMinOvRedraw_(); }
 function qMinOvMode_(i){
@@ -14100,9 +14166,9 @@ function qNormSearch(v){
   const el = $('mdl'); if (!el) return;
   const act = document.activeElement;
   const pos = (act && act.id === 'qnSearch') ? act.selectionStart : null;
-  el.innerHTML = qNormHtml_();
+  egFill_(el, qNormHtml_());
   const node = $('qnSearch');
-  if (node){ node.focus(); if (pos !== null){ try { node.setSelectionRange(pos,pos); } catch(e){} } }
+  if (node && document.activeElement !== node){ node.focus(); if (pos !== null){ try { node.setSelectionRange(pos,pos); } catch(e){} } }
 }
 
 /** Điền 1 đơn giá xuống mọi dòng máy ĐANG HIỆN (tôn trọng bộ lọc). Chưa ghi gì. */
@@ -21025,7 +21091,7 @@ function kkVeSo_(){
     + 'onclick="kkLocSo(\''+k+'\',\''+v+'\')">'+nhan+'</button>';
 
   let h = '<div class="msg" style="margin-bottom:8px">'
-    + '<input class="si" style="flex:1" placeholder="🔍 Mã máy · vật tư · trại · người kiểm kê…" '
+    + '<input class="si" id="kkSoQ" style="flex:1" placeholder="🔍 Mã máy · vật tư · trại · người kiểm kê…" '
     +   'value="'+esc(KK.f.q)+'" oninput="kkLocSo(\'q\',this.value)">'
     + nut('huong','','Tất cả') + nut('huong','Hụt','Hụt') + nut('huong','Thừa','Thừa')
     + nut('muc','Nghiêm trọng','Nghiêm trọng') + nut('muc','Cần rà soát','Cần rà soát')
@@ -21033,8 +21099,8 @@ function kkVeSo_(){
     + '</div>';
 
   if (!rows.length){
-    box.innerHTML = h + '<div class="empty">'
-      + (L.total ? 'Không có dòng nào khớp bộ lọc.' : 'Chưa có lần kiểm kê nào được ghi.')+'</div>';
+    egFill_(box, h + '<div class="empty">'
+      + (L.total ? 'Không có dòng nào khớp bộ lọc.' : 'Chưa có lần kiểm kê nào được ghi.')+'</div>');
     return;
   }
 
@@ -21090,7 +21156,7 @@ function kkVeSo_(){
   if (rows.length > 400)
     h += '<div style="font-size:11px;color:var(--mu);margin-top:4px">Đang hiện 400 dòng mới nhất trong '
        + rows.length + ' dòng khớp bộ lọc.</div>';
-  box.innerHTML = h;
+  egFill_(box, h);
 }
 
 /** Bỏ dấu + hạ chữ thường để ô tìm gõ "kiem ke" cũng ra "kiểm kê".
@@ -24038,6 +24104,31 @@ RP_CT['ls-may'] = function (code, label){
   #cbPanel.cb-max{height:100vh!important;height:100dvh!important;border-radius:0}
   .cb-ft textarea{font-size:16px} /* 16px: iOS không tự phóng to khi bấm vào ô nhập */
 }
+/* V799 · thanh lịch sử hỏi đáp (kiểu ChatGPT / Claude): khung rộng thì nằm cố định bên trái, khung hẹp thì trượt đè lên */
+.cb-row{flex:1;min-height:0;display:flex;position:relative}
+.cb-main{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
+.cb-side{display:none;flex-direction:column;position:absolute;left:0;top:0;bottom:0;width:min(290px,86%);background:#f8faf9;border-right:1px solid var(--bd,#e2e8f0);z-index:3;box-shadow:6px 0 18px rgba(0,0,0,.14)}
+#cbPanel.cb-side-on .cb-side{display:flex}
+#cbPanel.cb-wide .cb-side{position:static;width:264px;flex:none;box-shadow:none}
+.cb-hs-top{padding:9px 9px 6px;display:flex;flex-direction:column;gap:7px;flex:none}
+.cb-hs-new{background:#0d6e3f;color:#fff;border:0;border-radius:9px;padding:7px 10px;font:inherit;font-size:12px;font-weight:700;cursor:pointer;text-align:left}
+.cb-hs-new:hover{background:#16a05e}
+.cb-hs-q{width:100%;box-sizing:border-box;border:1px solid var(--bd,#cbd5e1);border-radius:9px;padding:6px 9px;font:inherit;font-size:12px;background:#fff;color:inherit}
+.cb-hs-list{flex:1;overflow-y:auto;padding:0 6px 10px}
+.cb-hs-g{font-size:10px;font-weight:700;color:var(--mu,#64748b);text-transform:uppercase;letter-spacing:.4px;margin:9px 4px 3px}
+.cb-hs-i{display:flex;gap:4px;align-items:flex-start;border-radius:8px;padding:5px 6px;cursor:pointer}
+.cb-hs-i:hover{background:#e8f7f0}
+.cb-hs-i.on{background:#d1f0df}
+.cb-hs-t{flex:1;min-width:0;background:none;border:0;padding:0;font:inherit;color:inherit;text-align:left;cursor:pointer}
+.cb-hs-t b{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:12px;font-weight:600;line-height:1.35}
+.cb-hs-t small{display:block;font-size:10px;color:var(--mu,#64748b);line-height:1.4;margin-top:1px}
+.cb-hs-x{background:none;border:0;color:#94a3b8;cursor:pointer;font-size:12px;padding:0 3px;flex:none}
+.cb-hs-x:hover{color:#b91c1c}
+.cb-hs-x.sure{color:#fff;background:#b91c1c;border-radius:6px;font-size:10.5px;padding:2px 6px}
+.cb-hs-msg{font-size:11.5px;color:var(--mu,#64748b);padding:10px 6px;line-height:1.5}
+.cb-hs-more{width:100%;background:#fff;border:1px solid var(--bd,#cbd5e1);border-radius:8px;padding:5px;font:inherit;font-size:11.5px;cursor:pointer;margin-top:6px;color:#0d6e3f}
+.cb-from{background:#eef2ff;border:1px solid #c7d2fe;color:#3730a3;border-radius:9px;padding:7px 10px;font-size:11.5px;line-height:1.5;margin-bottom:10px}
+.cb-by{font-size:10px;color:var(--mu,#64748b);margin:0 4px 2px}
 @media (prefers-reduced-motion:reduce){#cbFab,.cb-dots i{transition:none;animation:none}.cb-body{scroll-behavior:auto}}
 </style>
 
@@ -24064,7 +24155,8 @@ RP_CT['ls-may'] = function (code, label){
   var KEEP_MEM = 3;                  // trí nhớ phiên: giữ và gửi lại bản ghi (mem) của N câu trả lời gần nhất — để câu sau kế thừa / chỉnh sửa được câu trước
   var MEM_TTL = 6 * 3600 * 1000;     // bản ghi quá 6 giờ thì bỏ (máy chủ cũng bỏ)
   var ST = { open: false, busy: false, msgs: [], owner: '', loadedFor: '', info: null, infoAt: 0,
-             codesRe: null, codesN: 0, t0: 0, timer: 0, wasReady: false, gone: 0, waitLbl: '', pend: [], imgBusy: 0 };
+             codesRe: null, codesN: 0, t0: 0, timer: 0, wasReady: false, gone: 0, waitLbl: '', pend: [], imgBusy: 0,
+             convId: '', hist: null };      // V799 · mã cuộc hội thoại đang mở + danh sách lịch sử dùng chung
 
   function $(id){ return document.getElementById(id); }
   function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function (c){
@@ -24107,10 +24199,10 @@ RP_CT['ls-may'] = function (code, label){
 
   /* ---- lưu hội thoại (sessionStorage có thể bị chặn / đầy → bọc try, hỏng thì chỉ mất lịch sử) ---- */
   function load(){
-    ST.msgs = [];
+    ST.msgs = []; ST.convId = '';
     try {
       var j = JSON.parse(sessionStorage.getItem(KEY) || 'null');
-      if (j && j.owner === who() && Array.isArray(j.msgs)) ST.msgs = j.msgs.slice(-MAXKEEP);
+      if (j && j.owner === who() && Array.isArray(j.msgs)){ ST.msgs = j.msgs.slice(-MAXKEEP); ST.convId = String(j.convId || ''); }
     } catch (e){}
     ST.loadedFor = who();
   }
@@ -24143,10 +24235,10 @@ RP_CT['ls-may'] = function (code, label){
     }).reverse();
   }
   function save(){
-    try { sessionStorage.setItem(KEY, JSON.stringify({ owner: who(), msgs: slim(false) })); return; } catch (e){}
-    try { sessionStorage.setItem(KEY, JSON.stringify({ owner: who(), msgs: slim(true) })); } catch (e2){}
+    try { sessionStorage.setItem(KEY, JSON.stringify({ owner: who(), convId: ST.convId, msgs: slim(false) })); return; } catch (e){}
+    try { sessionStorage.setItem(KEY, JSON.stringify({ owner: who(), convId: ST.convId, msgs: slim(true) })); } catch (e2){}
   }
-  function wipe(){ ST.msgs = []; ST.loadedFor = ''; ST.info = null; try { sessionStorage.removeItem(KEY); } catch (e){} }
+  function wipe(){ ST.msgs = []; ST.convId = ''; ST.hist = null; ST.loadedFor = ''; ST.info = null; var hp = $('cbPanel'); if (hp) hp.classList.remove('cb-side-on'); var hl = $('cbHsList'); if (hl) hl.innerHTML = ''; try { sessionStorage.removeItem(KEY); } catch (e){} }
 
   /* ---- tô mã máy: dựng một regex từ Sheet 1 đang có trên web ---- */
   function codesRe(){
@@ -24858,11 +24950,17 @@ RP_CT['ls-may'] = function (code, label){
       '<div class="cb-rs cb-rs-l" data-rs="l" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Kéo để đổi chiều rộng khung (hoặc dùng phím mũi tên)" title="Kéo để đổi chiều rộng"></div>'
       + '<div class="cb-rs cb-rs-t" data-rs="t" tabindex="0" role="separator" aria-orientation="horizontal" aria-label="Kéo để đổi chiều cao khung (hoặc dùng phím mũi tên)" title="Kéo để đổi chiều cao"></div>'
       + '<div class="cb-rs cb-rs-tl" data-rs="lt" tabindex="0" role="separator" aria-label="Kéo để đổi cả chiều rộng và chiều cao (bấm đúp để về cỡ mặc định)" title="Kéo để đổi cỡ khung · bấm đúp: về mặc định"></div>'
-      + '<div class="cb-hd"><div class="cb-t"><b>Trợ lý eGreen</b><small id="cbSub">Hỏi bằng tiếng Việt, trả lời từ dữ liệu thật</small></div>'
+      + '<div class="cb-hd"><button class="cb-ib" id="cbHist" type="button" title="Lịch sử hỏi đáp (dùng chung)" aria-label="Lịch sử hỏi đáp" aria-expanded="false">☰</button><div class="cb-t"><b>Trợ lý eGreen</b><small id="cbSub">Hỏi bằng tiếng Việt, trả lời từ dữ liệu thật</small></div>'
       + '<button class="cb-ib" id="cbMax" type="button" title="Phóng to / thu nhỏ khung (bấm đúp thanh tiêu đề cũng được)" aria-label="Phóng to khung" aria-pressed="false">'
       + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/></svg></button>'
-      + '<button class="cb-ib" id="cbClear" type="button" title="Xoá cuộc trò chuyện" aria-label="Xoá cuộc trò chuyện">🗑</button>'
+      + '<button class="cb-ib" id="cbClear" type="button" title="Cuộc trò chuyện mới (cuộc cũ vẫn nằm trong lịch sử)" aria-label="Cuộc trò chuyện mới">＋</button>'
       + '<button class="cb-ib" id="cbClose" type="button" title="Đóng" aria-label="Đóng">✕</button></div>'
+      + '<div class="cb-row">'
+      + '<div class="cb-side" id="cbSide" aria-label="Lịch sử hỏi đáp">'
+      + '<div class="cb-hs-top"><button type="button" class="cb-hs-new" id="cbHsNew">＋ Cuộc trò chuyện mới</button>'
+      + '<input class="cb-hs-q" id="cbHsQ" type="search" placeholder="Tìm: mã máy, nội dung, người hỏi…" aria-label="Tìm trong lịch sử" autocomplete="off"></div>'
+      + '<div class="cb-hs-list" id="cbHsList"></div></div>'
+      + '<div class="cb-main">'
       + '<div class="cb-warn" id="cbWarn"></div>'
       + '<div class="cb-body" id="cbBody" aria-live="polite"></div>'
       + '<div class="cb-pv" id="cbPv" aria-label="Ảnh đính kèm"></div>'
@@ -24871,16 +24969,15 @@ RP_CT['ls-may'] = function (code, label){
       + '<button class="cb-ab" id="cbCam" type="button" title="Chụp ảnh trực tiếp bằng camera" aria-label="Chụp ảnh">📷</button>'
       + '<input type="file" id="cbFile" accept="image/*" multiple hidden><input type="file" id="cbCamIn" accept="image/*" capture="environment" hidden>'
       + '<textarea id="cbIn" rows="1" maxlength="1000" placeholder="Hỏi về máy, sản lượng, bảo dưỡng, vật tư… hoặc gửi ảnh (📎 tải · 📷 chụp · Ctrl+V dán) để AI xem" aria-label="Câu hỏi"></textarea>'
-      + '<button class="cb-send" id="cbSend" type="button">Gửi</button></div>';
+      + '<button class="cb-send" id="cbSend" type="button">Gửi</button></div>'
+      + '</div></div>';
     document.body.appendChild(fab);
     document.body.appendChild(p);
 
     $('cbClose').onclick = function (){ setOpen(false); };
     szLoad(); szBind(p); szApply();
-    $('cbClear').onclick = function (){
-      if (ST.busy) return;
-      ST.msgs = []; save(); render();
-    };
+    $('cbClear').onclick = newChat;
+    histBind(p);
     $('cbSend').onclick = function (){ submit(); };
     var ta = $('cbIn');
     ta.addEventListener('input', grow);
@@ -25151,13 +25248,14 @@ RP_CT['ls-may'] = function (code, label){
     if ((!q && !imgs.length) || ST.busy || !ready()) return false;
     if (ST.loadedFor !== who()) load();
     var upto = opt.histUpTo != null ? opt.histUpTo : ST.msgs.length;
-    var prior = ST.msgs.slice(0, upto).filter(function (m){ return !m.err; });
+    var prior = ST.msgs.slice(0, upto).filter(function (m){ return !m.err && !m.hidden; });
     var hist = opt.fresh ? [] : prior.slice(-SEND_HIST).map(function (m){ return { role: m.role, content: m.content + (m.nImg ? ' [kèm ' + m.nImg + ' ảnh]' : '') }; });
     var mems = opt.fresh ? [] : memsOf(prior);
     var um = { role: 'user', content: q || '(gửi ảnh)' };
     if (imgs.length){ um.nImg = imgs.length; um.thumbs = imgs.map(function (x){ return x.thumb; }); }
     if (opt.deep) um.deep = true;
     if (opt.fresh) um.fresh = true;
+    ST.opening = '';
     ST.msgs.push(um);
     save();
     ST.busy = true; ST.t0 = Date.now();
@@ -25166,6 +25264,7 @@ RP_CT['ls-may'] = function (code, label){
     ST.timer = setInterval(tick, 1000);
 
     var body = { action: 'chatAsk', question: q, history: hist };
+    if (ST.convId) body.convId = ST.convId;
     if (imgs.length){ body.images = imgs.map(function (x){ return { mime: x.mime, data: x.data }; }); ST.waitLbl = 'AI đang xem ảnh…'; }
     if (mems.length) body.mem = mems;
     try { var ui = (typeof chatUiCtx_ === 'function') ? chatUiCtx_() : null; if (ui) body.ui = ui; } catch (e) {}   // màn hình + bộ lọc đang mở: để bot điều tra đúng tập máy người dùng đang nhìn
@@ -25173,6 +25272,8 @@ RP_CT['ls-may'] = function (code, label){
     if (opt.fresh) body.fresh = true;
     call(body).then(function (d){
       if (d && d.ok && d.answer){
+        if (d.convId) ST.convId = String(d.convId);
+        if (ST.hist) ST.hist.stale = true;
         ST.msgs.push({
           role: 'assistant', content: String(d.answer), tools: d.tools || [], sources: d.sources || [], ms: d.ms || 0,
           copy: d.copy ? String(d.copy) : '', engine: d.engine || '', provider: d.provider || '', model: d.model || '',
@@ -25193,6 +25294,7 @@ RP_CT['ls-may'] = function (code, label){
       ST.msgs.push({ role: 'assistant', content: (e && e.message) ? e.message : 'Lỗi kết nối.', err: true });
     }).then(function (){
       clearInterval(ST.timer); ST.busy = false; save(); render();
+      if (ST.hist && ST.hist.stale && sideOn()) histLoad();
     });
     return true;
   }
@@ -25290,14 +25392,19 @@ RP_CT['ls-may'] = function (code, label){
         + (priv ? '<small>' + priv + '</small>' : '') + '</div>'
         + '<div class="cb-chips">' + chips.map(function (s){ return '<button type="button" class="cb-chip" data-q="' + esc(s) + '">' + esc(s) + '</button>'; }).join('') + '</div>';
     }
+    if (ST.msgs.length && ST.msgs[0].fromHist){
+      var f0 = ST.msgs[0];
+      h += '<div class="cb-from">🕘 Đang xem cuộc hỏi đáp của <b>' + esc(f0.by || '?') + '</b> · ' + esc(vnTime(f0.at)) + (f0.site ? ' · ' + esc(f0.site) : '')
+        + '. Số liệu trong câu trả lời là <b>tại thời điểm hỏi</b>; gõ tiếp ở ô dưới để hỏi nối vào cuộc này.</div>';
+    }
     var lastAns = -1;
     ST.msgs.forEach(function (m, i){ if (m.role === 'assistant' && !m.err) lastAns = i; });
     ST.msgs.forEach(function (m, i){
       if (m.role === 'user'){
-        h += '<div class="cb-m cb-u">' + (m.nImg ? '<div class="cb-ut">' + (m.thumbs && m.thumbs.length ? m.thumbs.map(function (t){ return '<img alt="Ảnh đã gửi" src="' + t + '">'; }).join('') : '<i>🖼 ' + m.nImg + ' ảnh</i>') + '</div>' : '') + '<div class="cb-b">' + esc(m.content) + '</div>' + (m.deep ? '<div class="cb-meta cb-tag">🔎 phân tích sâu</div>' : '') + (m.fresh ? '<div class="cb-meta cb-tag">↺ hỏi mới, không kế thừa</div>' : '') + '</div>';
+        h += '<div class="cb-m cb-u">' + (m.fromHist ? '<div class="cb-by">' + esc(m.by || '') + ' · ' + esc(vnTime(m.at)) + '</div>' : '') + (m.nImg ? '<div class="cb-ut">' + (m.thumbs && m.thumbs.length ? m.thumbs.map(function (t){ return '<img alt="Ảnh đã gửi" src="' + t + '">'; }).join('') : '<i>🖼 ' + m.nImg + ' ảnh</i>') + '</div>' : '') + '<div class="cb-b">' + esc(m.content) + '</div>' + (m.deep ? '<div class="cb-meta cb-tag">🔎 phân tích sâu</div>' : '') + (m.fresh ? '<div class="cb-meta cb-tag">↺ hỏi mới, không kế thừa</div>' : '') + '</div>';
       } else {
         h += '<div class="cb-m cb-a' + (m.err ? ' cb-err' : '') + '"><div class="cb-b">' + (m.err ? '<p>' + esc(m.content) + '</p>' : md(m.content)) + '</div>';
-        if (!m.err){
+        if (!m.err && !m.hidden){
           if (m.aiError) h += '<div class="cb-meta cb-aierr">⚠ Phần AI không chạy được nên đây là kết quả của bot quy tắc: ' + esc(m.aiError) + '</div>';
           if (m.noMem && i === lastAns) h += '<div class="cb-rep-w">⚠ Máy chủ đang chạy CHATBOT.gs bản cũ nên chưa nhớ được các lượt trước (báo cáo đã lập, phạm vi, số đã tra): mỗi câu hỏi sẽ bị làm lại từ đầu. Nạp lại file CHATBOT.gs, rồi Triển khai → Quản lý bản triển khai → Phiên bản mới.</div>';
           if (m.report || m.showRep) h += repCard(m, i);
@@ -25314,7 +25421,145 @@ RP_CT['ls-may'] = function (code, label){
     body.scrollTop = keepScroll ? prevTop : body.scrollHeight;
     var btn = $('cbSend'); if (btn) btn.disabled = ST.busy;
     var clr = $('cbClear'); if (clr) clr.style.display = ST.msgs.length ? '' : 'none';
+    histMark();
     if (ST.busy) tick();
+  }
+
+  /* ============================================================================
+   *  V799 · LỊCH SỬ HỎI ĐÁP DÙNG CHUNG (web eGreen + web sửa chữa) — dữ liệu ở máy chủ (CHATBOT.gs: chatHistList / Get / Delete).
+   *  Ô tìm được dựng MỘT lần và không bị vẽ lại, nên gõ tiếng Việt (Telex/VNI) không bị loạn chữ.
+   * ========================================================================== */
+  var HS_KEY = 'egreen_chat_side';
+  function sideOn(){ var p = $('cbPanel'); return !!(p && p.classList.contains('cb-side-on')); }
+  function setSide(on, remember){
+    var p = $('cbPanel'); if (!p) return;
+    p.classList.toggle('cb-side-on', !!on);
+    var b = $('cbHist'); if (b) b.setAttribute('aria-expanded', on ? 'true' : 'false');
+    if (remember && p.classList.contains('cb-wide')){ try { localStorage.setItem(HS_KEY, on ? '1' : '0'); } catch (e){} }
+    if (on && (!ST.hist || ST.hist.stale || Date.now() - ST.hist.at > 60000)) histLoad();
+  }
+  /** Khung rộng (≥ 640px) → thanh lịch sử nằm cố định, mặc định mở; hẹp → ẩn, bấm ☰ mới trượt ra. */
+  function histFit(){
+    var p = $('cbPanel'); if (!p || !p.offsetWidth) return;
+    var wide = p.offsetWidth >= 640;
+    if (wide === p.classList.contains('cb-wide')) return;
+    p.classList.toggle('cb-wide', wide);
+    var pref = '1'; try { pref = localStorage.getItem(HS_KEY) || '1'; } catch (e){}
+    setSide(wide && pref !== '0', false);
+  }
+  function histBind(p){
+    $('cbHist').onclick = function (){ setSide(!sideOn(), true); };
+    $('cbHsNew').onclick = newChat;
+    var t = 0, q = $('cbHsQ');
+    var go = function (){ clearTimeout(t); t = setTimeout(function (){ histLoad(); }, 450); };
+    q.addEventListener('input', function (e){ if (!e.isComposing) go(); });
+    q.addEventListener('compositionend', go);
+    q.addEventListener('search', go);
+    $('cbHsList').addEventListener('click', function (e){
+      var t = e.target && e.target.closest ? e.target.closest('[data-hid],[data-hdel],[data-hold],[data-hmore]') : null;
+      if (!t) return;
+      if (t.hasAttribute('data-hdel')){
+        if (!t.classList.contains('sure')){ t.classList.add('sure'); t.textContent = 'Xoá?'; setTimeout(function (){ t.classList.remove('sure'); t.textContent = '✕'; }, 3000); return; }
+        histDelete(t.getAttribute('data-hdel'));
+      }
+      else if (t.hasAttribute('data-hid')) histOpen(t.getAttribute('data-hid'));
+      else if (t.hasAttribute('data-hmore')) histLoad((ST.hist && ST.hist.limit || 60) + 60);
+      else if (t.hasAttribute('data-hold')){
+        var o = ST.hist && ST.hist.old && ST.hist.old[Number(t.getAttribute('data-hold'))];
+        if (!o || ST.busy) return;
+        newChat();
+        var ta = $('cbIn'); if (ta){ ta.value = o.q; grow(); ta.focus(); }
+        toast('Câu cũ chưa được lưu câu trả lời — bấm Gửi để hỏi lại', 'info');
+      }
+    });
+    if (typeof ResizeObserver === 'function') new ResizeObserver(histFit).observe(p);
+    else window.addEventListener('resize', histFit);
+  }
+  function newChat(){
+    if (ST.busy){ toast('Đang chờ câu trả lời, xong rồi hãy mở cuộc khác', 'info'); return; }
+    ST.msgs = []; ST.convId = ''; ST.opening = ''; save(); render();
+    var p = $('cbPanel'); if (p && !p.classList.contains('cb-wide')) setSide(false);
+  }
+  function histLoad(limit){
+    if (!ready()) return;
+    var q = ($('cbHsQ') && $('cbHsQ').value || '').trim();
+    var prev = ST.hist || {};
+    var h = ST.hist = { q: q, limit: limit || (q === prev.q ? prev.limit : 0) || 60, items: prev.q === q ? prev.items : null, old: prev.q === q ? prev.old : null,
+                        total: prev.total || 0, at: Date.now(), stale: false, loading: true, err: '' };
+    histRender();
+    call({ action: 'chatHistList', q: q, limit: h.limit, old: true }).then(function (d){
+      if (ST.hist !== h) return;                              // đã gõ tiếp: bỏ kết quả cũ
+      h.loading = false;
+      if (d && d.ok){ h.items = d.items || []; h.old = d.old || []; h.total = d.total || 0; }
+      else h.err = (d && /Unknown chat action/.test(String(d.error))) ? 'Máy chủ chưa nạp CHATBOT.gs mới nên chưa có lịch sử. Dán file mới rồi Triển khai → Phiên bản mới.' : String((d && d.error) || 'Không tải được lịch sử.');
+      histRender();
+    }).catch(function (e){ if (ST.hist !== h) return; h.loading = false; h.err = (e && e.message) || 'Lỗi kết nối.'; histRender(); });
+  }
+  function vnTime(at){
+    var m = String(at || '').match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+    return m ? (m[4] + ':' + m[5] + ' ' + m[3] + '/' + m[2] + '/' + m[1]) : String(at || '');
+  }
+  function histGroup(at){
+    var m = String(at || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!m) return 'Cũ hơn';
+    var now = new Date(), days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(+m[1], +m[2] - 1, +m[3])) / 86400000);
+    return days <= 0 ? 'Hôm nay' : (days === 1 ? 'Hôm qua' : (days <= 7 ? '7 ngày qua' : 'Cũ hơn'));
+  }
+  function histRender(){
+    var box = $('cbHsList'), x = ST.hist; if (!box || !x) return;
+    var h = '', last = '';
+    if (x.err) h += '<div class="cb-hs-msg">⚠ ' + esc(x.err) + '</div>';
+    if (x.loading && !x.items) h += '<div class="cb-hs-msg">Đang tải lịch sử…</div>';
+    (x.items || []).forEach(function (c){
+      var g = histGroup(c.at);
+      if (g !== last){ last = g; h += '<div class="cb-hs-g">' + g + '</div>'; }
+      h += '<div class="cb-hs-i" data-hid="' + esc(c.id) + '"><button type="button" class="cb-hs-t" title="' + esc(c.title) + '"><b>' + esc(c.title) + '</b><small>'
+        + esc(c.by || '') + ' · ' + esc(vnTime(c.at)) + (c.site === 'Web sửa chữa' ? ' · 🔧 web sửa chữa' : '') + (c.n > 1 ? ' · ' + c.n + ' câu' : '') + '</small></button>'
+        + (c.canDelete ? '<button type="button" class="cb-hs-x" data-hdel="' + esc(c.id) + '" title="Xoá khỏi lịch sử" aria-label="Xoá">✕</button>' : '') + '</div>';
+    });
+    if (x.items && x.total > x.items.length) h += '<button type="button" class="cb-hs-more" data-hmore="1">Xem thêm (' + (x.total - x.items.length) + ')</button>';
+    if (x.old && x.old.length){
+      h += '<div class="cb-hs-g">Câu hỏi cũ — chưa lưu câu trả lời</div>';
+      x.old.forEach(function (o, i){
+        h += '<div class="cb-hs-i" data-hold="' + i + '"><button type="button" class="cb-hs-t" title="Bấm để hỏi lại"><b>' + esc(o.q) + '</b><small>' + esc(o.by || '') + ' · ' + esc(vnTime(o.at)) + '</small></button></div>';
+      });
+    }
+    if (!x.loading && !x.err && !(x.items || []).length && !(x.old || []).length)
+      h += '<div class="cb-hs-msg">' + (x.q ? 'Không tìm thấy cuộc hỏi đáp nào khớp.' : 'Chưa có lịch sử. Câu hỏi tiếp theo sẽ được lưu ở đây cho mọi người cùng xem.') + '</div>';
+    box.innerHTML = h;
+    histMark();
+  }
+  function histMark(){
+    var box = $('cbHsList'); if (!box) return;
+    Array.prototype.forEach.call(box.querySelectorAll('[data-hid]'), function (el){ el.classList.toggle('on', el.getAttribute('data-hid') === ST.convId); });
+  }
+  function histOpen(id){
+    if (ST.busy){ toast('Đang chờ câu trả lời, xong rồi hãy mở cuộc khác', 'info'); return; }
+    var p = $('cbPanel'), body = $('cbBody');
+    ST.opening = id;
+    if (p && !p.classList.contains('cb-wide')) setSide(false);
+    if (body) body.innerHTML = '<div class="cb-hs-msg">Đang mở cuộc hỏi đáp…</div>';
+    call({ action: 'chatHistGet', id: id }).then(function (d){
+      if (ST.opening !== id || ST.busy) return;
+      ST.opening = '';
+      if (!(d && d.ok)){ toast((d && d.error) || 'Không mở được', 'err'); render(); if (d && d.gone) histLoad(); return; }
+      var msgs = [];
+      (d.turns || []).forEach(function (t){
+        msgs.push({ role: 'user', content: String(t.q || ''), fromHist: true, by: t.by, at: t.at, site: t.site, nImg: t.nImg || 0 });
+        if (t.hidden){ msgs.push({ role: 'assistant', content: 'Câu trả lời này có số liệu về tiền nên tài khoản của bạn không được xem.', hidden: true }); return; }
+        var x = t.x || {};
+        msgs.push({ role: 'assistant', content: String(t.a || ''), tools: x.tools || [], sources: x.sources || [], ms: x.ms || 0, copy: x.copy || '', engine: x.engine || '', model: x.model || '',
+                    estimated: !!x.estimated, tables: Array.isArray(x.tables) ? x.tables : [], charts: Array.isArray(x.charts) ? x.charts : [], report: x.report || null });
+      });
+      ST.msgs = msgs; ST.convId = d.id; save(); render();
+    }).catch(function (e){ if (ST.opening === id){ ST.opening = ''; toast((e && e.message) || 'Lỗi kết nối', 'err'); render(); } });
+  }
+  function histDelete(id){
+    call({ action: 'chatHistDelete', id: id }).then(function (d){
+      if (!(d && d.ok)){ toast((d && d.error) || 'Không xoá được', 'err'); return; }
+      if (ST.convId === id && !ST.busy){ ST.msgs = []; ST.convId = ''; save(); render(); }
+      histLoad();
+    }).catch(function (e){ toast((e && e.message) || 'Lỗi kết nối', 'err'); });
   }
 
   /* ---- theo dõi đăng nhập / đăng xuất (web không phát sự kiện nên hỏi nhẹ 2 giây/lần như hq*) ---- */
@@ -25364,7 +25609,7 @@ RP_CT['ls-may'] = function (code, label){
  *  Phải khớp EG_READONLY_ACTIONS bên Code.gs (xem TRIEN_KHAI_DIEUCHUYEN.md).
  * ========================================================================== */
 if (typeof POST_READONLY !== 'undefined')
-  ['dcInfo', 'dcPreview', 'qlvtMoveLog'].forEach(a => { if (POST_READONLY.indexOf(a) < 0) POST_READONLY.push(a); });
+  ['dcInfo', 'dcPreview', 'qlvtMoveLog', 'dcUndoList', 'dcUndoPreview', 'dcUndoScan'].forEach(a => { if (POST_READONLY.indexOf(a) < 0) POST_READONLY.push(a); });
 
 /* ============================================================================
  *  1 · NÚT "ĐIỀU CHUYỂN MÁY" Ở TRANG "DANH SÁCH & ĐỊNH MỨC MÁY"
@@ -25375,7 +25620,8 @@ viewMaster = function(){
   if (S.perm && S.perm.editData && h.indexOf('dcOpen(') < 0)
     h = h.replace('Định mức máy</h1>',
       'Định mức máy <button class="btn bg-b sm" style="margin-left:12px;vertical-align:middle" onclick="dcOpen()" '
-      + 'title="Đổi máy · Thu hồi hệ thống · Lắp đặt mới">🔄 Điều chuyển máy</button></h1>');
+      + 'title="Đổi máy · Thu hồi hệ thống · Lắp đặt mới">🔄 Điều chuyển máy</button> '
+      + '<button class="btn bg-gr sm" style="vertical-align:middle" onclick="dcuOpen()" title="Trả lại số liệu của một lần điều chuyển">↩ Hoàn tác điều chuyển</button></h1>');
   return h;
 };
 
@@ -25762,6 +26008,77 @@ async function dcDoApply(){
     dcBusy_(false);
     toast('Lỗi: ' + e.message, 'err');
   }
+}
+
+/* ============================================================================
+ *  V799 · ↩ HOÀN TÁC ĐIỀU CHUYỂN  (server: dcj* trong Code.gs, sổ ở sheet "42. Sổ hoàn tác điều chuyển")
+ * ========================================================================== */
+const DCU = { items: [], note: '' };
+const DCU_MODE = { swap: 'Đổi máy', recall: 'Thu hồi', install: 'Lắp đặt' };
+function dcuBox_(list, bg, fg){
+  return (list && list.length) ? '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;font-size:11.5px;line-height:1.6;max-height:34vh;overflow:auto;background:' + bg + ';color:' + fg + '">'
+    + list.map(x => '• ' + esc(x)).join('<br>') + '</div>' : '';
+}
+function dcuShell_(body, foot){
+  openOv('<div class="mh"><div><h2>↩ Hoàn tác điều chuyển</h2><p>Trả lại đúng những ô mà lần điều chuyển đã đổi. Ô nào đã được sửa tiếp thì giữ nguyên.</p></div>'
+    + '<button class="mcl" onclick="closeOv()">✕</button></div><div class="mb">' + body + '</div><div class="mf">' + (foot || '<button class="btn bg-gr" onclick="closeOv()">Đóng</button>') + '</div>', 'dcu');
+}
+async function dcuOpen(){
+  dcuShell_('<div class="dcinfo">Đang đối chiếu với báo cáo bên web sửa chữa…</div>');
+  DCU.note = '';
+  try {
+    const sc = await apiPost({ action: 'dcUndoScan' });
+    if (!sc || !sc.ok) DCU.note = (sc && sc.error) || 'Không đối chiếu được với web sửa chữa.';
+    else DCU.note = [(sc.undone || []).length ? 'Vừa tự hoàn tác: ' + sc.undone.map(u => u.ref + ' (' + u.codes.join(', ') + ')').join('; ') : '',
+                     (sc.waiting || []).length ? 'Không còn thấy báo cáo ' + sc.waiting.join(', ') + ' bên web sửa chữa — sẽ tự hoàn tác ở lượt kiểm tra sau (khoảng 5 phút).' : '']
+                     .concat(sc.notes || []).filter(Boolean).join('\n');
+    if (sc && sc.undone && sc.undone.length){ try { S.transfers.loaded = false; await reloadAll({ withQlvt: true }); } catch (e){} }
+    const d = await apiPost({ action: 'dcUndoList' });
+    if (!d || !d.ok) throw new Error((d && d.error) || 'Không đọc được sổ hoàn tác');
+    DCU.items = d.items || [];
+    dcuList_();
+  } catch (e){ dcuShell_(dcuBox_(['Lỗi: ' + e.message], '#fef2f2', '#991b1b')); }
+}
+function dcuList_(){
+  const rows = DCU.items.map(x => {
+    const done = x.status === 'Đã hoàn tác' || x.status === 'Hoàn tác một phần';
+    return '<tr><td style="white-space:nowrap">' + esc(String(x.at).slice(0, 16)) + '<div style="font-size:10px;color:var(--mu)">' + esc(x.user) + '</div></td>'
+      + '<td><b>' + esc(x.codes.join(', ')) + '</b><div style="font-size:10px;color:var(--mu)">' + esc(DCU_MODE[x.mode] || x.mode) + (x.ref ? ' · ' + esc(x.ref) : '') + '</div></td>'
+      + '<td><span class="b bmu">' + esc(x.status) + '</span>' + (x.result ? '<div style="font-size:10px;color:var(--mu);max-width:260px">' + esc(x.result.slice(0, 240)) + '</div>' : '') + '</td>'
+      + '<td style="text-align:right">' + (done ? '' : '<button class="btn bg-b sm" onclick="dcuPreview_(\'' + esc(x.id) + '\')">↩ Xem &amp; hoàn tác</button>') + '</td></tr>';
+  }).join('');
+  dcuShell_(dcuBox_(DCU.note ? DCU.note.split('\n') : [], '#fffbeb', '#92400e')
+    + (rows ? '<div class="tw" style="max-height:52vh;margin-top:8px"><table><thead><tr><th>Lúc ghi</th><th>Máy</th><th>Tình trạng</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+            : '<div class="dcinfo">Chưa có lần điều chuyển nào trong sổ hoàn tác.</div>'));
+}
+async function dcuPreview_(id){
+  const x = DCU.items.find(i => i.id === id) || { codes: [] };
+  const head = '<div style="font-size:12.5px"><b>' + esc(x.codes.join(', ')) + '</b> · ' + esc(DCU_MODE[x.mode] || x.mode || '') + (x.ref ? ' · ' + esc(x.ref) : '') + ' · ' + esc(String(x.at || '').slice(0, 16)) + '</div>';
+  const back = '<button class="btn bg-gr" onclick="dcuList_()">‹ Quay lại</button>';
+  dcuShell_(head + '<div class="dcinfo">Đang xem trước…</div>', back);
+  try {
+    const p = await apiPost({ action: 'dcUndoPreview', id: id });
+    if (!p || !p.ok) throw new Error((p && p.error) || 'Không xem trước được');
+    dcuShell_(head
+      + dcuBox_(p.errors, '#fef2f2', '#991b1b')
+      + (p.lines.length ? '<div class="dcsec">Sẽ trả lại</div>' + dcuBox_(p.lines, '#f0fdf4', '#166534') : '<div class="dcinfo">Không còn ô nào cần trả.</div>')
+      + (p.kept.length ? '<div class="dcsec">Giữ nguyên (đã bị đổi sau lần điều chuyển)</div>' + dcuBox_(p.kept, '#fffbeb', '#92400e') : '')
+      + (p.rebuilt ? '<div class="dcinfo">Lần này được dựng lại từ dữ liệu cũ nên có thể thiếu số giờ màn hình hoặc ngày lắp đặt gốc — kiểm tra lại hai ô đó sau khi hoàn tác.</div>' : ''),
+      back + '<button class="btn bg-r" ' + (p.valid ? '' : 'disabled') + ' onclick="dcuApply_(\'' + esc(id) + '\')">↩ Xác nhận hoàn tác</button>');
+  } catch (e){ dcuShell_(head + dcuBox_([e.message], '#fef2f2', '#991b1b'), back); }
+}
+async function dcuApply_(id){
+  if (!confirm('Hoàn tác lần điều chuyển này? Số liệu sẽ được trả lại trên Google Sheet và đồng bộ sang web sửa chữa.')) return;
+  try {
+    const r = await apiPost({ action: 'dcUndoApply', id: id });
+    if (!r || !r.ok) throw new Error((r && r.error) || 'Không hoàn tác được');
+    closeOv(); DC.info = {}; DC.res = null;
+    toast('✓ Đã hoàn tác: trả ' + r.restored.length + ' ô' + (r.kept.length ? ' · giữ nguyên ' + r.kept.length + ' ô' : ''), 'ok');
+    (r.warnings || []).forEach(w => toast('⚠ ' + w, 'err'));
+    try { S.transfers.loaded = false; } catch (e){}
+    try { await reloadAll({ withQlvt: true }); } catch (e){}
+    try { renderCurrent(); } catch (e){}
+  } catch (e){ toast('Lỗi: ' + e.message, 'err'); }
 }
 </script>
 
