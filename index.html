@@ -3998,13 +3998,45 @@ function dodListHtml_(list, dir, unit){
   }).join('');
 }
 
+/* DANH SÁCH MÁY CỦA BẢNG CHI TIẾT NGÀY — mọi máy ĐANG HOẠT ĐỘNG theo bộ lọc, kể cả máy không có số, cộng thêm máy
+ * trạng thái khác mà ngày đó vẫn có số. totals.detailByDay chỉ chứa máy có ô số ở Sheet 5, nên dùng riêng nó thì máy
+ * chưa nối đồng hồ / mất tín hiệu biến mất khỏi bảng — đúng những máy cần để ý nhất. Biểu đồ và tổng không đổi. */
+function dayDetailRows_(day, filteredM, totals){
+  const rows = (totals.detailByDay[day-1] || []).map(r => Object.assign({}, r, { state: (r.kwh > 0 || r.hours > 0) ? 'run' : 'idle', note: '' }));
+  if (day > maxValidDayOfMonth_() || isKeptTailDay_(day)) return rows;      // ngày chưa tới: không coi là "thiếu số"
+  const key = c => String(c || '').trim().toUpperCase();
+  const daysOf = new Map();                                                  // mã máy → các ngày trong tháng có số
+  totals.detailByDay.forEach((list, i) => list.forEach(r => {
+    const k = key(r.code); if (!daysOf.has(k)) daysOf.set(k, []); daysOf.get(k).push(i + 1);
+  }));
+  const seen = new Set(rows.map(r => key(r.code)));
+  filteredM.forEach(m => {
+    const code = String(m._byLetter.B || '').trim();
+    if (!code || seen.has(key(code)) || statusKey(m) !== 'active') return;
+    seen.add(key(code));
+    const had = daysOf.get(key(code)) || [];
+    const before = had.filter(d => d < day);
+    rows.push({ code, kwh: null, hours: null, avgKw: null, state: 'none',
+                note: before.length ? 'gần nhất ngày ' + before[before.length - 1] : (had.length ? '' : 'từ đầu tháng') });
+  });
+  return rows;
+}
+const DAY_STATE_ = { run: ['bg', 'Có chạy'], idle: ['bmu', 'Không chạy'], none: ['ba', 'Chưa có số liệu'] };
+/* Xếp theo chỉ số đang xem, rồi máy có chạy → không chạy → chưa có số, rồi theo tên trại cho dễ dò. */
+function sortDayRows_(rows, metric){
+  const val = r => { const v = metric==='kwh' ? r.kwh : (metric==='hours' ? r.hours : r.avgKw); return v == null ? -1 : v; };
+  const rank = { run: 0, idle: 1, none: 2 };
+  return rows.sort((a,b) => val(b) - val(a) || rank[a.state] - rank[b.state]
+    || String(farmOfCode_(a.code) || '').localeCompare(String(farmOfCode_(b.code) || ''), 'vi'));
+}
+
 function openDayDrilldown(day, metric){
   { const _ym = anActiveYm_(); if (_ym) return hqWithMonth_(_ym, function(){ return openDayDrilldown(day, metric); }); }
   const filteredM = applyAnalysisFilters_(S.master.rows);
   const totals = computeDailyTotals_(filteredM);
   const pickVal_ = r => metric==='kwh' ? r.kwh : (metric==='hours' ? r.hours : r.avgKw);
-  const dayRows = (totals.detailByDay[day-1] || []).slice()
-    .sort((a,b) => (pickVal_(b) ?? -1) - (pickVal_(a) ?? -1));
+  const dayRows = sortDayRows_(dayDetailRows_(day, filteredM, totals), metric);
+  const nState = k => dayRows.filter(r => r.state === k).length;
   const label = metric==='kwh' ? 'Điện phát ra' : (metric==='hours' ? 'Giờ chạy' : 'Công suất phát trung bình');
   // Với công suất TB, "tổng" của cả ngày = tổng điện ÷ tổng giờ (không cộng dồn từng máy)
   const sum = metric==='avgkw'
@@ -4061,21 +4093,22 @@ function openDayDrilldown(day, metric){
 
   openOv(`
     <div class="mh">
-      <div><h2>Chi tiết ngày ${day} · ${label}</h2><p>${dayRows.length} máy · ${metric==='avgkw'?'Công suất TB toàn hệ thống':'Tổng'} ${nfd_(sum)} ${unit}</p></div>
+      <div><h2>Chi tiết ngày ${day} · ${label}</h2><p>${dayRows.length} máy: ${nState('run')} có chạy · ${nState('idle')} không chạy · ${nState('none')} chưa có số liệu — ${metric==='avgkw'?'Công suất TB toàn hệ thống':'Tổng'} ${nfd_(sum)} ${unit}</p></div>
       <button class="mcl" onclick="closeOv()">✕</button>
     </div>
     <div class="mb">
       ${dodHtml}
       ${causeHtml}
       <div class="tw" style="max-height:55vh"><table>
-        <thead><tr><th>Mã máy</th><th>Trang trại</th><th style="text-align:right">Điện phát (kWh)</th><th style="text-align:right">Giờ chạy (h)</th><th style="text-align:right">CS phát TB (kW)</th></tr></thead>
+        <thead><tr><th>Mã máy</th><th>Trang trại</th><th style="text-align:right">Điện phát (kWh)</th><th style="text-align:right">Giờ chạy (h)</th><th style="text-align:right">CS phát TB (kW)</th><th>Tình trạng số liệu</th></tr></thead>
         <tbody>${dayRows.map(r=>`<tr>
           <td><span class="mm">${esc(r.code)}</span></td>
           ${farmCell_(r.code)}
           <td style="text-align:right;font-family:var(--mono)">${nfd_(r.kwh)}</td>
           <td style="text-align:right;font-family:var(--mono)">${nfd_(r.hours)}</td>
           <td style="text-align:right;font-family:var(--mono);font-weight:${metric==='avgkw'?'700':'400'}">${nfd_(r.avgKw)}</td>
-        </tr>`).join('') || '<tr><td colspan="5"><div class="empty">Không có dữ liệu.</div></td></tr>'}</tbody>
+          <td><span class="b ${DAY_STATE_[r.state][0]}">${DAY_STATE_[r.state][1]}</span>${r.note ? ` <span style="font-size:9px;color:var(--mu)">${esc(r.note)}</span>` : ''}</td>
+        </tr>`).join('') || '<tr><td colspan="6"><div class="empty">Không có dữ liệu.</div></td></tr>'}</tbody>
       </table></div>
     </div>
     <div class="mf">
@@ -4089,11 +4122,12 @@ function exportDayDrilldownCsv(day, metric){
   { const _ym = anActiveYm_(); if (_ym) return hqWithMonth_(_ym, function(){ return exportDayDrilldownCsv(day, metric); }); }
   const filteredM = applyAnalysisFilters_(S.master.rows);
   const totals = computeDailyTotals_(filteredM);
-  const rows = (totals.detailByDay[day-1] || []).map(r => ({
+  const rows = sortDayRows_(dayDetailRows_(day, filteredM, totals), metric).map(r => ({
     'Mã máy': r.code, 'Trang trại': farmOfCode_(r.code),
-    'Điện phát (kWh)': r.kwh ?? '', 'Giờ chạy (h)': r.hours ?? '', 'CS phát TB (kW)': r.avgKw ?? ''
+    'Điện phát (kWh)': r.kwh ?? '', 'Giờ chạy (h)': r.hours ?? '', 'CS phát TB (kW)': r.avgKw ?? '',
+    'Tình trạng số liệu': DAY_STATE_[r.state][1] + (r.note ? ' (' + r.note + ')' : '')
   }));
-  exportCsv({ headers:['Mã máy','Trang trại','Điện phát (kWh)','Giờ chạy (h)','CS phát TB (kW)'], rows }, `phan-tich-ngay-${day}${anFileTag_()}`);
+  exportCsv({ headers:['Mã máy','Trang trại','Điện phát (kWh)','Giờ chạy (h)','CS phát TB (kW)','Tình trạng số liệu'], rows }, `phan-tich-ngay-${day}${anFileTag_()}`);
 }
 
 function exportAnalysisFullCsv(){
@@ -25273,6 +25307,7 @@ RP_CT['ls-may'] = function (code, label){
     call(body).then(function (d){
       if (d && d.ok && d.answer){
         if (d.convId) ST.convId = String(d.convId);
+        if (d.histError) toast('Chưa lưu được câu trả lời vào lịch sử: ' + d.histError, 'err');
         if (ST.hist) ST.hist.stale = true;
         ST.msgs.push({
           role: 'assistant', content: String(d.answer), tools: d.tools || [], sources: d.sources || [], ms: d.ms || 0,
@@ -25394,14 +25429,14 @@ RP_CT['ls-may'] = function (code, label){
     }
     if (ST.msgs.length && ST.msgs[0].fromHist){
       var f0 = ST.msgs[0];
-      h += '<div class="cb-from">🕘 Đang xem cuộc hỏi đáp của <b>' + esc(f0.by || '?') + '</b> · ' + esc(vnTime(f0.at)) + (f0.site ? ' · ' + esc(f0.site) : '')
+      h += '<div class="cb-from">🕘 Đang xem ' + (f0.by ? 'cuộc hỏi đáp của <b>' + esc(f0.by) + '</b>' : 'một cuộc hỏi đáp đã lưu') + ' · ' + esc(vnTime(f0.at)) + (f0.site ? ' · ' + esc(f0.site) : '')
         + '. Số liệu trong câu trả lời là <b>tại thời điểm hỏi</b>; gõ tiếp ở ô dưới để hỏi nối vào cuộc này.</div>';
     }
     var lastAns = -1;
     ST.msgs.forEach(function (m, i){ if (m.role === 'assistant' && !m.err) lastAns = i; });
     ST.msgs.forEach(function (m, i){
       if (m.role === 'user'){
-        h += '<div class="cb-m cb-u">' + (m.fromHist ? '<div class="cb-by">' + esc(m.by || '') + ' · ' + esc(vnTime(m.at)) + '</div>' : '') + (m.nImg ? '<div class="cb-ut">' + (m.thumbs && m.thumbs.length ? m.thumbs.map(function (t){ return '<img alt="Ảnh đã gửi" src="' + t + '">'; }).join('') : '<i>🖼 ' + m.nImg + ' ảnh</i>') + '</div>' : '') + '<div class="cb-b">' + esc(m.content) + '</div>' + (m.deep ? '<div class="cb-meta cb-tag">🔎 phân tích sâu</div>' : '') + (m.fresh ? '<div class="cb-meta cb-tag">↺ hỏi mới, không kế thừa</div>' : '') + '</div>';
+        h += '<div class="cb-m cb-u">' + (m.fromHist ? '<div class="cb-by">' + (m.by ? esc(m.by) + ' · ' : '') + esc(vnTime(m.at)) + '</div>' : '') + (m.nImg ? '<div class="cb-ut">' + (m.thumbs && m.thumbs.length ? m.thumbs.map(function (t){ return '<img alt="Ảnh đã gửi" src="' + t + '">'; }).join('') : '<i>🖼 ' + m.nImg + ' ảnh</i>') + '</div>' : '') + '<div class="cb-b">' + esc(m.content) + '</div>' + (m.deep ? '<div class="cb-meta cb-tag">🔎 phân tích sâu</div>' : '') + (m.fresh ? '<div class="cb-meta cb-tag">↺ hỏi mới, không kế thừa</div>' : '') + '</div>';
       } else {
         h += '<div class="cb-m cb-a' + (m.err ? ' cb-err' : '') + '"><div class="cb-b">' + (m.err ? '<p>' + esc(m.content) + '</p>' : md(m.content)) + '</div>';
         if (!m.err && !m.hidden){
@@ -25456,7 +25491,7 @@ RP_CT['ls-may'] = function (code, label){
     q.addEventListener('compositionend', go);
     q.addEventListener('search', go);
     $('cbHsList').addEventListener('click', function (e){
-      var t = e.target && e.target.closest ? e.target.closest('[data-hid],[data-hdel],[data-hold],[data-hmore]') : null;
+      var t = e.target && e.target.closest ? e.target.closest('[data-hid],[data-hdel],[data-hold],[data-hmore],[data-holdshow]') : null;
       if (!t) return;
       if (t.hasAttribute('data-hdel')){
         if (!t.classList.contains('sure')){ t.classList.add('sure'); t.textContent = 'Xoá?'; setTimeout(function (){ t.classList.remove('sure'); t.textContent = '✕'; }, 3000); return; }
@@ -25464,6 +25499,7 @@ RP_CT['ls-may'] = function (code, label){
       }
       else if (t.hasAttribute('data-hid')) histOpen(t.getAttribute('data-hid'));
       else if (t.hasAttribute('data-hmore')) histLoad((ST.hist && ST.hist.limit || 60) + 60);
+      else if (t.hasAttribute('data-holdshow')){ ST.showOld = !ST.showOld; histRender(); }
       else if (t.hasAttribute('data-hold')){
         var o = ST.hist && ST.hist.old && ST.hist.old[Number(t.getAttribute('data-hold'))];
         if (!o || ST.busy) return;
@@ -25482,6 +25518,7 @@ RP_CT['ls-may'] = function (code, label){
   }
   function histLoad(limit){
     if (!ready()) return;
+    if ($('cbHsQ')) $('cbHsQ').placeholder = (S.perm && S.perm.admin) ? 'Tìm: mã máy, nội dung, người hỏi…' : 'Tìm: mã máy, nội dung…';
     var q = ($('cbHsQ') && $('cbHsQ').value || '').trim();
     var prev = ST.hist || {};
     var h = ST.hist = { q: q, limit: limit || (q === prev.q ? prev.limit : 0) || 60, items: prev.q === q ? prev.items : null, old: prev.q === q ? prev.old : null,
@@ -25514,14 +25551,15 @@ RP_CT['ls-may'] = function (code, label){
       var g = histGroup(c.at);
       if (g !== last){ last = g; h += '<div class="cb-hs-g">' + g + '</div>'; }
       h += '<div class="cb-hs-i" data-hid="' + esc(c.id) + '"><button type="button" class="cb-hs-t" title="' + esc(c.title) + '"><b>' + esc(c.title) + '</b><small>'
-        + esc(c.by || '') + ' · ' + esc(vnTime(c.at)) + (c.site === 'Web sửa chữa' ? ' · 🔧 web sửa chữa' : '') + (c.n > 1 ? ' · ' + c.n + ' câu' : '') + '</small></button>'
+        + (c.by ? esc(c.by) + ' · ' : '') + esc(vnTime(c.at)) + (c.site === 'Web sửa chữa' ? ' · 🔧 web sửa chữa' : '') + (c.n > 1 ? ' · ' + c.n + ' câu' : '') + '</small></button>'
         + (c.canDelete ? '<button type="button" class="cb-hs-x" data-hdel="' + esc(c.id) + '" title="Xoá khỏi lịch sử" aria-label="Xoá">✕</button>' : '') + '</div>';
     });
     if (x.items && x.total > x.items.length) h += '<button type="button" class="cb-hs-more" data-hmore="1">Xem thêm (' + (x.total - x.items.length) + ')</button>';
     if (x.old && x.old.length){
-      h += '<div class="cb-hs-g">Câu hỏi cũ — chưa lưu câu trả lời</div>';
-      x.old.forEach(function (o, i){
-        h += '<div class="cb-hs-i" data-hold="' + i + '"><button type="button" class="cb-hs-t" title="Bấm để hỏi lại"><b>' + esc(o.q) + '</b><small>' + esc(o.by || '') + ' · ' + esc(vnTime(o.at)) + '</small></button></div>';
+      /* câu cũ không có câu trả lời nên mặc định thu gọn, để thanh bên chỉ hiện những cuộc mở ra đọc được ngay */
+      h += '<button type="button" class="cb-hs-more" data-holdshow="1" aria-expanded="' + !!ST.showOld + '">' + (ST.showOld ? '▾' : '▸') + ' Câu hỏi cũ không có câu trả lời (' + x.old.length + ')</button>';
+      if (ST.showOld) x.old.forEach(function (o, i){
+        h += '<div class="cb-hs-i" data-hold="' + i + '"><button type="button" class="cb-hs-t" title="Bấm để hỏi lại"><b>' + esc(o.q) + '</b><small>' + (o.by ? esc(o.by) + ' · ' : '') + esc(vnTime(o.at)) + '</small></button></div>';
       });
     }
     if (!x.loading && !x.err && !(x.items || []).length && !(x.old || []).length)
@@ -25546,7 +25584,7 @@ RP_CT['ls-may'] = function (code, label){
       var msgs = [];
       (d.turns || []).forEach(function (t){
         msgs.push({ role: 'user', content: String(t.q || ''), fromHist: true, by: t.by, at: t.at, site: t.site, nImg: t.nImg || 0 });
-        if (t.hidden){ msgs.push({ role: 'assistant', content: 'Câu trả lời này có số liệu về tiền nên tài khoản của bạn không được xem.', hidden: true }); return; }
+        if (t.hidden){ msgs.push({ role: 'assistant', content: t.why || 'Câu trả lời này có số liệu về tiền nên tài khoản của bạn không được xem.', hidden: true }); return; }
         var x = t.x || {};
         msgs.push({ role: 'assistant', content: String(t.a || ''), tools: x.tools || [], sources: x.sources || [], ms: x.ms || 0, copy: x.copy || '', engine: x.engine || '', model: x.model || '',
                     estimated: !!x.estimated, tables: Array.isArray(x.tables) ? x.tables : [], charts: Array.isArray(x.charts) ? x.charts : [], report: x.report || null });
