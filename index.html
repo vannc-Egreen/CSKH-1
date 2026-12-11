@@ -2880,8 +2880,9 @@ const FC_STOP_DAYS = 3;    // 3 ngày có số gần nhất đều không chạy
 const FC_SILENT    = 7;    // không có số từ 7 ngày → mất số liệu
 const FC_FLAT_PCT  = 1;    // lệch trong ±1% coi là ngang
 const FC_MONTHS    = 6;    // số tháng trước vẽ trên biểu đồ
-const FC_RECENT    = 7;    // "đang đạt" = trung bình 7 ngày có số gần nhất
-const FC_MIN_GAIN  = 30;   // thêm được dưới 30 kWh/ngày (hoặc dưới 5%) coi là dao động, không đưa vào kế hoạch
+const FC_RECENT    = 3;    // "đang đạt" = trung bình 3 ngày có số gần nhất (máy phục hồi/sụt giảm thấy ngay)
+const FC_OK_PCT    = 90;   // máy đạt từ 90% mức yêu cầu là ĐẠT → rút khỏi danh sách; dưới đó là phải xử lý
+const FC_MIN_GAIN  = 30;   // hụt dưới 30 kWh/ngày coi là dao động, không đưa vào danh sách
 const FC_KEEP_PCT  = 80;   // máy phải giữ = nhóm đứng đầu làm ra 80% sản lượng đang đạt
 const FC_GROUPS = [
   { id:1, name:'Chủ lực — chạy liên tục, đạt thiết kế',       color:'#166534', bg:'#dcfce7' },
@@ -3008,11 +3009,13 @@ function fcModel_(){
   const total = group('Toàn hệ thống', rows, rg.all, prevMonthStats_(codesOf(rows)));
   const prevLabel = total.prev ? total.prev.label : null;
   const daysAll = rg.all.daysWithData;
-  return {
+  const m = {
     month: ctx.month, dim, last: Math.max(0, Math.min(ctx.dataDay, dim)), remain: Math.max(0, dim - ctx.dataDay),
     days: daysAll, prevLabel, prevDim: prevLabel ? daysInMonthLabel_(prevLabel) : 0,
     regions, total, machines: fcMachines_(rows, daysAll, prevLabel),
   };
+  regions.concat([total]).forEach(c => { c.target = fcTarget_(m, c); });
+  return m;
 }
 
 /** Số liệu các tháng trước (Sheet 9) cho một tập máy. */
@@ -3031,51 +3034,100 @@ function fcHistory_(codes){
   });
 }
 
+/* ---------- Mức phải đạt so tháng trước, có tính máy tăng thêm ---------- */
+/* Mức phải đạt = TB mỗi ngày của tháng trước × số ngày tháng này
+ *              + công suất THIẾT KẾ của máy tăng thêm × số ngày từ khi máy bắt đầu phát.
+ * Máy tăng thêm = tháng trước không phát điện, tháng này đã phát (mới lắp hoặc chạy lại).
+ * Máy đã rút ("Chưa lắp đặt") vốn đã nằm ngoài cả hai tháng. */
+function fcTarget_(m, c){
+  if (!c.prev) return null;
+  const fresh = m.machines.filter(x => c.codes.has(x.code) && !(x.prevDay > 0)).map(x => {
+    const first = x.days.findIndex(d => d.k > 0);
+    return first < 0 ? null : { code:x.code, design:x.designKw, first, days:m.dim - first };
+  }).filter(Boolean);
+  const base = c.prev.avgKwhPerDay * m.dim;
+  const added = fresh.reduce((s,f) => s + f.design * f.days, 0);
+  return { base, added, total: base + added, addDay: fresh.reduce((s,f) => s + f.design, 0), fresh };
+}
+
+/* ---------- Trạng thái từng máy tính đến một ngày ---------- */
+/* Yêu cầu của máy = mức nó TỪNG ĐẠT (khi chạy trong tháng, hoặc TB tháng trước), không vượt thiết kế;
+ * máy tăng thêm thì yêu cầu là thiết kế. Ngày chưa có số không tính là 0 (tránh báo sụt giảm oan);
+ * cả cửa sổ không có số thì coi là không phát. */
+function fcStates_(m, c, dataIdx, j){
+  const win = dataIdx.slice(Math.max(0, j - FC_RECENT + 1), j + 1);
+  const upto = dataIdx[j] + 1;
+  const prevName = m.prevLabel ? fcShort_(m.prevLabel) : 'tháng trước';
+  const list = m.machines.filter(x => c.codes.has(x.code)).map(x => {
+    let runDays = 0, runKwh = 0;
+    for (let i = 0; i < upto && i < x.days.length; i++){
+      const d = x.days[i];
+      const ran = d.h != null ? d.h > 0 : d.k > 0;
+      if (ran){ runDays++; runKwh += d.k || 0; }
+    }
+    const vals = win.map(i => x.days[i] ? x.days[i].k : null).filter(v => v != null);
+    const now = vals.length ? vals.reduce((a,b) => a + b, 0) / vals.length : 0;
+    const own = runDays ? runKwh / runDays : 0;
+    const best = Math.max(own, x.prevDay);
+    const proven = x.designKw > 0 ? Math.min(best, x.designKw) : best;
+    const fresh = !!c.prev && !(x.prevDay > 0) && runKwh > 0;
+    const need = fresh && x.designKw > 0 ? x.designKw : proven;
+    const from = fresh && x.designKw > 0 ? 'thiết kế (máy mới thêm)' : (x.prevDay >= own ? 'mức ' + prevName : 'mức khi chạy');
+    const below = need > 0 && need - now >= Math.max(FC_MIN_GAIN, need * (100 - FC_OK_PCT) / 100);
+    return Object.assign({}, x, { now, need, from, below, fresh, miss: win.length - vals.length });
+  });
+  return { win, list };
+}
+
 /* ---------- Kế hoạch xử lý: muốn đạt mục tiêu thì làm máy nào ---------- */
-/* Mọi số đều theo kWh/ngày để đối chiếu được với biểu đồ theo ngày:
- *   đang đạt        = trung bình 7 ngày có số gần nhất (cộng từng máy = tổng của miền)
- *   giữ dự báo      = phải giữ đúng mức trung bình cả tháng cho tới cuối tháng
- *   đạt tháng trước = (TB tháng trước × số ngày tháng này − đã đạt) ÷ số ngày còn lại
- * Bước 1: đưa máy đang tụt về mức nó TỪNG ĐẠT (khi chạy trong tháng, hoặc TB tháng trước).
- * Bước 2: chỉ khi cần thêm — nâng máy lên 80% thiết kế. Mục tiêu một máy không vượt thiết kế. */
+/* Mọi số đều theo kWh/ngày:
+ *   giữ dự báo   = phải giữ đúng mức trung bình cả tháng cho tới cuối tháng
+ *   đạt yêu cầu  = (mức phải đạt cả tháng − đã đạt) ÷ số ngày còn lại
+ * Bước 1: đưa máy đang hụt về mức yêu cầu của nó. Bước 2: chỉ khi cần thêm — nâng lên 80% thiết kế.
+ * Danh sách tính lại mỗi ngày: máy đạt lại thì tự rút, máy sụt thì tự thêm. */
 function fcPlan_(m, c){
   const T = c.totals;
   if (!T || !c.daysData) return null;
   const rem = Math.max(0, m.dim - c.daysData);
-  const win = [];
-  for (let i = T.detailByDay.length - 1; i >= 0 && win.length < FC_RECENT; i--) if (T.detailByDay[i].length) win.unshift(i);
-  const prevName = m.prevLabel ? fcShort_(m.prevLabel) : 'tháng trước';
+  const dataIdx = [];
+  T.detailByDay.forEach((d,i) => { if (d.length) dataIdx.push(i); });
+  const last = dataIdx.length - 1;
   const alerts = (S.alerts && S.alerts.alerts) || [];
   const soon = new Set(alerts.filter(a => a.type === 'due-soon').map(a => String(a.maCode)));
   const over = new Set(alerts.filter(a => a.type === 'overdue').map(a => String(a.maCode)));
 
-  const list = m.machines.filter(x => c.codes.has(x.code)).map(x => {
-    const now = win.reduce((s,i) => s + ((x.days[i] && x.days[i].k) || 0), 0) / win.length;
-    const own = x.runDays ? x.runKwh / x.runDays : 0;
-    const best = Math.max(own, x.prevDay);
-    const miss = win.filter(i => !x.days[i] || x.days[i].k == null).length;   // ngày chưa có số trong 7 ngày
-    return Object.assign({}, x, { now, miss, proven: x.designKw > 0 ? Math.min(best, x.designKw) : best,
-      from: x.prevDay >= own ? 'mức ' + prevName : 'mức khi chạy', over: over.has(x.code), soon: soon.has(x.code) });
-  });
-  const bigEnough = (gain, target) => gain >= Math.max(FC_MIN_GAIN, target * 0.05);
+  const cur = fcStates_(m, c, dataIdx, last);
+  const list = cur.list.map(x => Object.assign(x, { over: over.has(x.code), soon: soon.has(x.code) }));
 
-  const step1 = list.filter(x => bigEnough(x.proven - x.now, x.proven))
-    .map(x => ({ x, step:1, target:x.proven, from:x.from, gain:x.proven - x.now }))
+  // Biến động so với ngày có số liền trước, và số ngày liên tiếp máy còn nằm trong danh sách
+  const belowAt = [];
+  for (let j = 0; j <= last; j++) belowAt[j] = new Set(fcStates_(m, c, dataIdx, j).list.filter(x => x.below).map(x => x.code));
+  list.forEach(x => {
+    x.streak = 0;
+    for (let j = last; j >= 0 && belowAt[j].has(x.code); j--) x.streak++;
+    x.isNewDrop = last > 0 && x.below && !belowAt[last-1].has(x.code);
+    x.recovered = last > 0 && !x.below && belowAt[last-1].has(x.code);
+  });
+  const prevDayFc = last > 0 ? (T.totalKwh - T.kwhByDay[dataIdx[last]]) / last * m.dim : null;
+
+  const step1 = list.filter(x => x.below)
+    .map(x => ({ x, step:1, target:x.need, from:x.from, gain:x.need - x.now }))
     .sort((a,b) => b.gain - a.gain);
   const raised = new Map(step1.map(r => [r.x.code, r.target]));
-  const step2 = list.filter(x => x.proven > 0 && x.designKw > 0).map(x => {
+  const step2 = list.filter(x => x.need > 0 && x.designKw > 0).map(x => {
     const base = raised.has(x.code) ? raised.get(x.code) : x.now;
     const target = x.designKw * BAD_THRESHOLD_PCT / 100;
     return { x, step:2, target, from: BAD_THRESHOLD_PCT + '% thiết kế', gain: target - base };
-  }).filter(r => bigEnough(r.gain, r.target)).sort((a,b) => b.gain - a.gain);
-  const unknown = list.filter(x => !(x.proven > 0));          // 2 tháng không chạy: chưa tính được
+  }).filter(r => r.gain >= Math.max(FC_MIN_GAIN, r.target * (100 - FC_OK_PCT) / 100)).sort((a,b) => b.gain - a.gain);
+  const unknown = list.filter(x => !(x.need > 0));            // 2 tháng không phát: chưa tính được
 
   const now = list.reduce((s,x) => s + x.now, 0);
+  const prevName = m.prevLabel ? fcShort_(m.prevLabel) : 'tháng trước';
   const goals = [];
   if (rem > 0){
     goals.push({ id:'keep', name:'Giữ được dự báo', total:c.fcKwh, need:c.dayKwh });
-    if (c.prev) goals.push({ id:'prev', name:'Đạt mức ' + prevName + ' trở lên', total:c.prev.avgKwhPerDay * m.dim,
-                             need:(c.prev.avgKwhPerDay * m.dim - c.actKwh) / rem });
+    if (c.target) goals.push({ id:'prev', name: c.target.added > 0 ? `Cao hơn ${prevName} (đã cộng máy tăng thêm)` : `Đạt mức ${prevName} trở lên`,
+                               total:c.target.total, need:(c.target.total - c.actKwh) / rem });
   }
   const rows = step1.concat(step2);
   let cum = now;
@@ -3093,42 +3145,67 @@ function fcPlan_(m, c){
   list.filter(x => x.now > 0).sort((a,b) => b.now - a.now).forEach(x => {
     if (acc < now * FC_KEEP_PCT / 100){ keep.push(x); acc += x.now; }
   });
-  return { name:c.name, c, list, rows, goals, keep, unknown, now, rem, nWin:win.length, prevName, max:cum };
+  return { name:c.name, c, list, rows, goals, keep, unknown, now, rem, prevName, max:cum,
+           prevDayFc, hasPrevDay: last > 0, lastDay: dataIdx[last] + 1, prevDataDay: last > 0 ? dataIdx[last-1] + 1 : null };
 }
 
 function fcNames_(rows, n){
   const codes = Array.from(new Set(rows.map(r => r.x.code)));
   return codes.slice(0, n).map(x => '<b>' + esc(x) + '</b>').join(', ') + (codes.length > n ? ` … (+${codes.length - n} máy)` : '');
 }
+function fcShift_(now, before){
+  const d = now - before;
+  if (Math.abs(d) < 1) return 'không đổi';
+  return `<b style="color:${d > 0 ? 'var(--g)' : 'var(--red)'}">${d > 0 ? '▲ tăng' : '▼ giảm'} ${nint_(Math.abs(d))} kWh</b>`;
+}
 
 /* ---------- Nhận xét (nằm dưới biểu đồ) ---------- */
 function fcNotesHtml_(m, plans){
-  const t = m.total;
   const word = d => d < 0 ? 'THẤP HƠN' : (d > 0 ? 'CAO HƠN' : 'NGANG');
-  let verdict = 'Chưa có số liệu tháng trước ở Sheet 9 nên chưa so sánh được.', dir = null;
-  if (t.prev){
-    const pd = fcPct_(t.dayKwh, t.prev.avgKwhPerDay);
-    dir = fcDir_(pd);
-    const diff = t.fcKwh - t.prev.power;
-    verdict = `Toàn hệ thống đang <b>${word(dir)}</b> tháng ${esc(m.prevLabel)}: trung bình <b>${nint_(t.dayKwh)}</b> so với <b>${nint_(t.prev.avgKwhPerDay)} kWh/ngày</b> (${fcDelta_(pd)}).
-      Đã đạt <b>${nint_(t.actKwh)} kWh = ${nfd_(t.actKwh / t.fcKwh * 100, 0)}%</b> dự báo <b>${nint_(t.fcKwh)} kWh</b>.`
-      + (dir !== 0 && (diff > 0) !== (dir > 0) ? ` Tổng cả tháng ${diff > 0 ? 'nhiều' : 'ít'} hơn ${fcShort_(m.prevLabel)} chỉ vì số ngày khác nhau (${m.dim} so với ${m.prevDim}), không phải máy chạy ${diff > 0 ? 'tốt' : 'kém'} hơn.` : '');
+  const prevName = m.prevLabel ? fcShort_(m.prevLabel) : 'tháng trước';
+  const box = (d, html, region) => `<div class="fc-note"${region ? ` data-fc-note="${esc(region)}"` : ''} style="padding:8px 12px;border-radius:8px;border-left:4px solid ${d === -1 ? 'var(--red)' : (d === 1 ? 'var(--g)' : 'var(--bd)')};background:${d === -1 ? '#fef2f2' : (d === 1 ? '#f0fdf4' : '#f8fafc')};font-size:11.5px;line-height:1.75;margin-bottom:8px">${html}</div>`;
+  const need = T => `${prevName} quy đổi ${m.dim} ngày ${nint_(T.base)}` + (T.added > 0 ? ` + máy tăng thêm theo thiết kế ${nint_(T.added)}` : '');
+  const against = c => {
+    const T = c.target, p = fcPct_(c.fcKwh, T.total);
+    return { d: fcDir_(p), html: `dự báo <b>${nint_(c.fcKwh)} kWh</b>, mức phải đạt <b>${nint_(T.total)} kWh</b> (${need(T)}) → <b>${word(fcDir_(p))}</b> yêu cầu ${fcDelta_(p)}` };
+  };
+
+  const t = m.total;
+  const moved = plans.filter(p => p.hasPrevDay);
+  let sys = box(null, 'Chưa có số liệu tháng trước ở Sheet 9 nên chưa so sánh được.'), dir = null;
+  if (t.target){
+    const a = against(t);
+    dir = a.d;
+    sys = box(a.d, `<b>Toàn hệ thống:</b> ${a.html}. Đã đạt <b>${nint_(t.actKwh)} kWh = ${nfd_(t.actKwh / t.fcKwh * 100, 0)}%</b> dự báo.`
+      + (moved.length ? ` So với số đến ngày ${moved[0].prevDataDay}, dự báo ${fcShift_(moved.reduce((s,p) => s + p.c.fcKwh, 0), moved.reduce((s,p) => s + p.prevDayFc, 0))}.` : ''));
   }
-  const box = (d, html) => `<div class="fc-note" style="padding:8px 12px;border-radius:8px;border-left:4px solid ${d === -1 ? 'var(--red)' : (d === 1 ? 'var(--g)' : 'var(--bd)')};background:${d === -1 ? '#fef2f2' : (d === 1 ? '#f0fdf4' : '#f8fafc')};font-size:11.5px;line-height:1.7;margin-bottom:8px">${html}</div>`;
+
+  const tag = x => `<span data-fc-flag="${esc(x.code)}"><b>${esc(x.code)}</b> (đang ${nint_(x.now)} / yêu cầu ${nint_(x.need)}${x.streak > 1 ? ', ' + x.streak + ' ngày' : ''}${x.miss ? ', thiếu số ' + x.miss + ' ngày' : ''})</span>`;
+  const line = (cls, title, color, items) => items.length
+    ? `<div class="${cls}" style="margin-top:3px"><b style="color:${color}">${title} (${items.length}):</b> ${items.join(' · ')}</div>` : '';
 
   const regions = plans.map(p => {
     const c = p.c;
-    if (!c.prev) return '';
-    const dk = fcPct_(c.dayKwh, c.prev.avgKwhPerDay), dh = fcPct_(c.dayH, c.prev.avgHoursPerDay), dw = fcPct_(c.kw, c.prev.avgKw);
-    const d = fcDir_(dk);
-    const why = d === -1 && dh != null && dw != null ? ` Giảm chủ yếu do <b>${dh < dw ? 'thiếu giờ chạy' : 'công suất phát thấp'}</b>.` : '';
-    return box(d, `<b>${esc(c.name)}</b> đang <b>${word(d)}</b> ${p.prevName}: ${nint_(c.dayKwh)} so với ${nint_(c.prev.avgKwhPerDay)} kWh/ngày (${fcDelta_(dk)}); giờ chạy ${fcDelta_(dh) || '—'}, công suất ${fcDelta_(dw) || '—'}.${why}
-      Đã đạt ${nint_(c.actKwh)} / ${nint_(c.fcKwh)} kWh dự báo.`);
+    const a = c.target ? against(c) : { d:null, html:`dự báo <b>${nint_(c.fcKwh)} kWh</b>` };
+    let why = '';
+    if (c.prev){
+      const dk = fcPct_(c.dayKwh, c.prev.avgKwhPerDay), dh = fcPct_(c.dayH, c.prev.avgHoursPerDay), dw = fcPct_(c.kw, c.prev.avgKw);
+      why = `<div>So thẳng trung bình ngày với ${prevName}: điện ${fcDelta_(dk) || '—'}, giờ chạy ${fcDelta_(dh) || '—'}, công suất ${fcDelta_(dw) || '—'}.`
+        + (a.d === -1 && dh != null && dw != null && Math.min(dh, dw) < 0 ? ` Hụt chủ yếu do <b>${dh < dw ? 'thiếu giờ chạy' : 'công suất phát thấp'}</b>.` : '') + '</div>';
+    }
+    const fresh = c.target && c.target.fresh.length
+      ? `<div class="fc-fresh">Máy tăng thêm so với ${prevName} (${c.target.fresh.length}): ${c.target.fresh.map(f => `<b>${esc(f.code)}</b> ${f.design > 0 ? '+' + nint_(f.design) + ' kWh/ngày' : '(chưa có số thiết kế ở Sheet 5)'}${f.first > 0 ? ' từ ngày ' + (f.first + 1) : ''}`).join(' · ')}.</div>` : '';
+    const down = p.list.filter(x => x.below).sort((x,y) => (y.need - y.now) - (x.need - x.now));
+    const status = line('fc-add', '🔻 Mới sụt giảm, thêm vào danh sách xử lý', 'var(--red)', down.filter(x => x.isNewDrop).map(tag))
+      + line('fc-open', p.hasPrevDay ? '⏳ Còn tồn, chưa đạt lại' : '🔻 Đang hụt, cần xử lý', '#92400e', down.filter(x => !x.isNewDrop).map(tag))
+      + line('fc-done', '✅ Đã đạt lại, rút khỏi danh sách', 'var(--g)', p.list.filter(x => x.recovered).map(x => `<b>${esc(x.code)}</b>`))
+      + (down.length ? '' : '<div style="color:var(--g);font-weight:700">Không còn máy nào đang hụt so với yêu cầu.</div>');
+    return box(a.d, `<div><b>${esc(c.name)}:</b> ${a.html}.${p.hasPrevDay ? ` So với số đến ngày ${p.prevDataDay}, dự báo ${fcShift_(c.fcKwh, p.prevDayFc)}.` : ''}</div>${fresh}${why}${status}`, c.name);
   }).join('');
 
   const goalRows = plans.map(p => p.goals.map((g, i) => `<tr data-fc-goal="${esc(p.name)}|${g.id}">
       ${i === 0 ? `<td rowspan="${p.goals.length}" style="font-weight:800;vertical-align:top">${esc(p.name)}</td>` : ''}
-      <td><b>${esc(g.name)}</b><div style="font-size:10px;color:var(--mu)">cả tháng ${nint_(g.total)} kWh</div></td>
+      <td style="white-space:normal"><b>${esc(g.name)}</b><div style="font-size:10px;color:var(--mu)">cả tháng ${nint_(g.total)} kWh</div></td>
       <td><b>${nint_(Math.max(0, g.need))}</b></td>
       <td>${nint_(p.now)}</td>
       <td>${g.short < 0.5 ? '<b style="color:var(--g)">Đang đủ</b>' : `<b style="color:var(--red)">${nint_(g.short)}</b>`}</td>
@@ -3145,11 +3222,11 @@ function fcNotesHtml_(m, plans){
   const odd = ((S.alerts && S.alerts.alerts) || []).filter(a => a.type === 'data-anomaly' && codes.has(String(a.maCode))).length;
   if (odd) warn.push(`Có ${odd} cảnh báo số liệu bất thường đang nằm trong phép tính, nên kiểm tra ở trang Cảnh báo.`);
 
-  return box(dir, verdict) + regions
+  return sys + regions
     + (goalRows ? `<div style="font-size:12px;font-weight:800;color:var(--s2);margin:10px 0 6px">Cần làm gì để đạt — tính cho ${plans[0].rem} ngày còn lại (kWh/ngày)</div>
-      <div class="tw fc-goals"><table><thead><tr>${['Miền','Mục tiêu','Cần đạt mỗi ngày','Đang đạt (7 ngày gần nhất)','Còn thiếu','Phải xử lý'].map(h => `<th style="white-space:normal">${h}</th>`).join('')}</tr></thead><tbody>${goalRows}</tbody></table></div>` : '')
+      <div class="tw fc-goals"><table><thead><tr>${['Miền','Mục tiêu','Cần đạt mỗi ngày',`Đang đạt (${FC_RECENT} ngày gần nhất)`,'Còn thiếu','Phải xử lý'].map(h => `<th style="white-space:normal">${h}</th>`).join('')}</tr></thead><tbody>${goalRows}</tbody></table></div>` : '')
     + (warn.length ? `<div style="font-size:10.5px;color:#92400e;line-height:1.7;margin-top:8px">${warn.map(w => '⚠️ ' + w).join('<br>')}</div>` : '')
-    + `<div style="font-size:10px;color:var(--mu);line-height:1.6;margin-top:8px">Dự báo = trung bình thực tế mỗi ngày (cùng số với đường TB trên biểu đồ theo ngày) × ${m.dim} ngày. Cao hay thấp so theo trung bình mỗi ngày.</div>`;
+    + `<div style="font-size:10px;color:var(--mu);line-height:1.6;margin-top:8px">Dự báo = trung bình thực tế mỗi ngày × ${m.dim} ngày, tính lại theo số mới nhất. Máy đạt từ ${FC_OK_PCT}% mức yêu cầu (trung bình ${FC_RECENT} ngày gần nhất) là đạt và tự rút khỏi nhận xét.</div>`;
 }
 
 /* ---------- Danh sách máy phải xử lý, có mốc đạt mục tiêu ---------- */
@@ -3163,23 +3240,23 @@ function fcTodo_(r){
     if (!todo.length) todo.push(`Tăng giờ chạy hoặc tải để đạt ${BAD_THRESHOLD_PCT}% thiết kế`);
   } else {
     todo = x.todo.filter(t => t !== 'Duy trì chế độ chạy hiện tại' && !t.startsWith('Gần đạt') && !t.startsWith('Quá hạn'));
-    if (!todo.length) todo.push('7 ngày gần đây tụt so với mức từng đạt: kiểm tra nguồn khí, tải, các lần dừng');
+    if (!todo.length) todo.push(`${FC_RECENT} ngày gần đây hụt so với yêu cầu: kiểm tra nguồn khí, tải, các lần dừng`);
     if (x.miss && !x.noData && !x.silent) todo.unshift(`<b style="color:var(--amb)">Thiếu số ${x.miss} ngày gần đây: kiểm tra đồng bộ trước khi kết luận máy tụt</b>`);
   }
   if (x.over) todo.push('Quá hạn bảo dưỡng: làm sớm');
   return todo.join('<br>');
 }
 function fcPlanTable_(p){
-  if (!p.rows.length) return '<div style="font-size:11px;color:var(--g);margin-bottom:8px">Không có máy nào đang tụt đáng kể so với mức từng đạt hoặc dưới ' + BAD_THRESHOLD_PCT + '% thiết kế.</div>';
+  if (!p.rows.length) return '<div style="font-size:11px;color:var(--g);margin-bottom:8px">Không có máy nào đang hụt so với yêu cầu hoặc dưới ' + BAD_THRESHOLD_PCT + '% thiết kế.</div>';
   const lastAt = p.goals.length ? Math.max.apply(null, p.goals.map(g => g.ok ? g.at : p.rows.length)) : p.rows.length;
   const mark = (txt, bg, color) => `<tr class="fc-mark"><td colspan="8" style="background:${bg};color:${color};font-weight:800;font-size:11px;white-space:normal">${txt}</td></tr>`;
   let body = p.goals.filter(g => g.short < 0.5).map(g => mark(`✓ ${esc(g.name)}: đang đủ (${nint_(p.now)} / cần ${nint_(Math.max(0, g.need))} kWh/ngày)`, '#dcfce7', '#166534')).join('');
   p.rows.forEach((r, i) => {
     if (i === 0 || p.rows[i-1].step !== r.step)
-      body += mark(r.step === 1 ? 'Bước 1 — đưa các máy đang tụt hoặc dừng về mức đã từng đạt' : `Bước 2 — cần thêm thì nâng công suất lên ${BAD_THRESHOLD_PCT}% thiết kế (khó hơn bước 1)`, '#f1f5f9', '#334155');
+      body += mark(r.step === 1 ? 'Bước 1 — đưa các máy đang hụt hoặc dừng về mức yêu cầu' : `Bước 2 — cần thêm thì nâng công suất lên ${BAD_THRESHOLD_PCT}% thiết kế (khó hơn bước 1)`, '#f1f5f9', '#334155');
     body += `<tr data-fc-plan="${esc(r.x.code)}" style="${i > lastAt ? 'opacity:.55' : ''}">
       <td>${i + 1}</td>
-      <td><b>${esc(r.x.code)}</b><div style="font-size:10px;color:var(--mu)">${esc(r.x.farm || '')}</div></td>
+      <td><b>${esc(r.x.code)}</b>${r.step === 1 ? (r.x.isNewDrop ? ' <span class="b br">MỚI SỤT</span>' : (r.x.streak > 1 ? ` <span class="b bmu">${r.x.streak} ngày</span>` : '')) : ''}<div style="font-size:10px;color:var(--mu)">${esc(r.x.farm || '')}</div></td>
       <td>${nint_(r.step === 1 ? r.x.now : r.target - r.gain)}${r.step === 2 && r.target - r.gain > r.x.now + 0.5 ? '<div style="font-size:10px;color:var(--mu)">sau bước 1</div>' : ''}</td>
       <td><b>${nint_(r.target)}</b><div style="font-size:10px;color:var(--mu)">${esc(r.from)}</div></td>
       <td><b style="color:var(--g)">+${nint_(r.gain)}</b></td>
@@ -3266,7 +3343,7 @@ function fcDrawCharts_(){
   const nulls = () => Array(n).fill(null);
   const total = FC_MODE === 'total';
 
-  const draw = (id, unit, dec, pickHist, now) => {
+  const draw = (id, unit, dec, pickHist, now, goalOf) => {
     const el = $(id); if (!el) return;
     if (el._chart) el._chart.destroy();
     const datasets = [];
@@ -3299,9 +3376,17 @@ function fcDrawCharts_(){
           const t = tops[R.def.key + '|' + n], v = now(R.c);
           if (t && v.done != null && v.fc > 0) ctx.fillText('đạt ' + Math.round(v.done / v.fc * 100) + '%', t.x, t.y - 15);
         });
+        if (goalOf) hist.forEach(R => {            // vạch cam: mức phải đạt (đã cộng máy tăng thêm)
+          const g = goalOf(R.c);
+          const di = chart.data.datasets.findIndex(ds => ds.stack === R.def.key);
+          if (g == null || di < 0 || !chart.isDatasetVisible(di)) return;
+          const bar = chart.getDatasetMeta(di).data[n], y = chart.scales.y.getPixelForValue(g), w = (bar.width || 20) + 8;
+          ctx.fillStyle = '#ea580c'; ctx.fillRect(bar.x - w / 2, y - 1.5, w, 3);
+        });
         ctx.restore();
       }
     };
+    const goalMax = goalOf ? Math.max(0, ...hist.map(R => goalOf(R.c) || 0)) : 0;
     el._chart = new Chart(el, {
       data:{ labels, datasets }, plugins:[topLabels],
       options:{
@@ -3311,14 +3396,15 @@ function fcDrawCharts_(){
           tooltip:{ backgroundColor:'#083d24', callbacks:{ label: c => c.parsed.y == null ? '' : ' ' + c.dataset.label + ': ' + nfd_(c.parsed.y, dec) + ' ' + unit } }
         },
         scales:{ x:{ stacked:true, grid:{ display:false }, ticks:{ font:{ family:'Be Vietnam Pro', size:9 } } },
-                 y:{ stacked:true, beginAtZero:true, grid:{ color:'#f1f5f9' }, ticks:{ font:{ family:'Be Vietnam Pro', size:9 } } } }
+                 y:{ stacked:true, beginAtZero:true, suggestedMax: goalMax || undefined, grid:{ color:'#f1f5f9' }, ticks:{ font:{ family:'Be Vietnam Pro', size:9 } } } }
       }
     });
   };
 
   draw('fcChKwh', total ? 'kWh' : 'kWh/ngày', 0,
     x => x.power == null ? null : (total ? x.power : x.power / x.days),
-    c => total ? { done: c.actKwh, fc: c.fcKwh } : { done: null, fc: c.dayKwh });
+    c => total ? { done: c.actKwh, fc: c.fcKwh } : { done: null, fc: c.dayKwh },
+    c => c.target ? (total ? c.target.total : c.target.total / m.dim) : null);
   draw('fcChH', total ? 'h' : 'h/ngày', 0,
     x => x.hours == null ? null : (total ? x.hours : x.hours / x.days),
     c => total ? { done: c.actH, fc: c.fcH } : { done: null, fc: c.dayH });
@@ -3345,7 +3431,7 @@ function fcCardHtml_(){
       <div class="cb"><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px">
         ${box('fcChKwh', 'Điện phát (kWh)')}${box('fcChH', 'Giờ vận hành (h)')}${box('fcChKw', 'Công suất trung bình (kW)')}
       </div>
-      <div style="font-size:10px;color:var(--mu);margin-top:6px">Cột tháng này: phần đậm = đã đạt, phần nhạt = còn lại để đủ dự báo.</div></div>
+      <div style="font-size:10px;color:var(--mu);margin-top:6px">Cột tháng này: phần đậm = đã đạt, phần nhạt = còn lại để đủ dự báo. Vạch cam ở biểu đồ điện = mức phải đạt${m.regions.filter(c => c.target).map(c => ` · ${esc(c.name)} ${nint_(c.target.total)} kWh`).join('')}.</div></div>
     </div>
 
     <div class="card fc-note-card">
@@ -3359,7 +3445,7 @@ function fcCardHtml_(){
         ${m.remain > 0 ? '' : '<div style="font-size:11px;color:var(--mu)">Tháng đã hết ngày, không còn kế hoạch bù.</div>'}
         ${plans.map(fcPlanHtml_).join('')}
         <div style="font-size:10.5px;color:var(--mu);line-height:1.7">Số "thêm đến cuối tháng" tính như xử lý xong ngay; chậm ngày nào mất phần "thêm mỗi ngày" của ngày đó.
-          Mức đưa về không vượt thiết kế; thay đổi dưới ${FC_MIN_GAIN} kWh/ngày hoặc dưới 5% không đưa vào danh sách. Việc cần làm là gợi ý theo số liệu, KTV kiểm tra tại trại để xác nhận.</div>
+          Mức yêu cầu không vượt thiết kế; máy đạt từ ${FC_OK_PCT}% yêu cầu hoặc hụt dưới ${FC_MIN_GAIN} kWh/ngày không đưa vào danh sách. Việc cần làm là gợi ý theo số liệu, KTV kiểm tra tại trại để xác nhận.</div>
         <details class="fc-full" style="margin-top:10px">
           <summary style="cursor:pointer;font-size:12px;font-weight:800;color:var(--s2)">Xem bảng xếp hạng tất cả máy so với thiết kế</summary>
           <div style="font-size:10.5px;color:var(--mu);line-height:1.7;margin-top:6px">Xếp theo nhóm, trong mỗi nhóm từ điện phát cao xuống thấp.
