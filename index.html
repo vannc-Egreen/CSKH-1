@@ -452,6 +452,10 @@ body.ro .rochip{display:inline-flex}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>Cảnh báo máy<span class="nbadge rd" id="nb-alarm">0</span>
       </div>
 
+      <div class="nitem" data-page="rpt" onclick="nav('rpt')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>Báo cáo tháng
+      </div>
+
       <div class="nsec">Danh mục</div>
       <div class="nitem" data-page="vtcat" onclick="nav('vtcat')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/><circle cx="7" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="7" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="7" cy="18" r="1.4" fill="currentColor" stroke="none"/></svg>Danh mục vật tư<span class="nbadge am" id="nb-vtcat">0</span>
@@ -493,6 +497,7 @@ body.ro .rochip{display:inline-flex}
       <div id="pg-sim" class="page"></div>
       <div id="pg-alarm" class="page"></div>
       <div id="pg-vtcat" class="page"></div>
+      <div id="pg-rpt" class="page"></div>
       <div id="pg-zalo" class="page"></div>
       <div id="pg-users" class="page"></div>
     </div>
@@ -1062,9 +1067,13 @@ const POST_READONLY = ['chotsoData','chotsoStatus','bdHistory','bdProfile','bdRe
                        'kkPreview','kkLog','kkAlerts','kkRecheck',
                        /* Soát lệch danh sách máy (QLVT.gs mục 13) — chỉ đọc rồi đối chiếu.
                         * 'maySyncRun' KHÔNG nằm đây: nó ghi vào Sheet 2 và Sheet 14. */
-                       'maySyncCheck'];
-/* Action chạy nền, có thanh trạng thái riêng → cũng không hiện lớp chặn. */
-const POST_BACKGROUND = ['smartgenRun','smartgenAutoSync'];
+                       'maySyncCheck',
+                       /* Ảnh/video bảo dưỡng + báo cáo tháng: chỉ đọc danh sách / mở báo cáo. Khớp EG_READONLY_ACTIONS bên Code.gs. */
+                       'bdMediaList','bdMediaZaloList','rptList','rptGet'];
+/* Action chạy nền, có thanh trạng thái riêng → cũng không hiện lớp chặn.
+ * bdMediaChunk/bdMediaFinish: mỗi ảnh gửi hàng chục gói — hiện lớp chặn + toast "đã ghi" cho từng gói là vô nghĩa;
+ * tiến độ do chính hàm tải ảnh báo qua setStatus. Vẫn là lệnh GHI (client + server đều đòi editData). */
+const POST_BACKGROUND = ['smartgenRun','smartgenAutoSync','bdMediaChunk','bdMediaFinish','bdMediaZaloAttach'];
 
 async function fetchJson_(url, opt, label){
   try {
@@ -1150,7 +1159,9 @@ async function apiPost(body){
       }, action);
       /* Ghi xong thì tự đón mốc mới của CHÍNH MÌNH — nếu không, 15 giây sau máy mình sẽ
        * báo "có người vừa thay đổi dữ liệu" cho đúng thay đổi mình vừa làm. */
-      if (writes && d && d.ok){
+      /* Ảnh/video bảo dưỡng không đổi dữ liệu trong bootstrap và server không bơm mốc cho chúng
+       * (xem Code.gs doPost) → bỏ qua bước "đón mốc mới": nếu không, mỗi gói ~1 MB kéo theo thêm một lượt GET. */
+      if (writes && !/^bdMedia(Chunk|Finish|ZaloAttach)$/.test(action) && d && d.ok){
         /* LƯU THÀNH CÔNG = dữ liệu gõ dở đã nằm an toàn trên Google Sheet. Đây là một
          * trong ba chỗ duy nhất được phép gỡ cờ _formDirty (xem chú thích ở cờ đó). */
         clearFormDirty_();
@@ -1957,7 +1968,7 @@ const PAGE_SOURCE = {
   dash:'both', alerts:'both', analysis:'core', monthly:'core', report:'both',
   tracking:'core', filter:'core', efficiency:'core', master:'core', spec:'core',
   stock:'qlvt', matcost:'qlvt', sim:'qlvt', alarm:'qlvt', vtcat:'qlvt',
-  users:'none',
+  users:'none', rpt:'none',
 };
 /* Từ khi có mốc dữ liệu (rev) hỏi mỗi 15 giây, việc tự tải lại theo trang chỉ còn
  * là lưới an toàn — kéo dài TTL để bấm qua lại giữa các trang không đốt hạn ngạch. */
@@ -2182,6 +2193,7 @@ function _renderPageInner_(p, el){
     case 'vtcat':    egFill_(el, viewVtCat()); break;
     case 'users':    egFill_(el, viewUsers()); break;
     case 'zalo':     egFill_(el, viewZalo()); ensureZalo_(); break;
+    case 'rpt':      egFill_(el, viewRpt()); ensureRpt_(); break;
   }
 }
 
@@ -6129,7 +6141,13 @@ function openTrackingEdit(rowId){
             <div class="iw">
               <div class="il">${esc(h)}</div>
               <input class="inp" id="${key(h)}" type="number" step="any" value="${esc(numVal(row[h]))}" placeholder="Số giờ máy chạy khi thực hiện">
+              ${bdMediaBox_(h, key)}
             </div>`).join('')}
+          <div class="iw">
+            <div class="il">Ngày thực hiện <span style="color:var(--amb);font-weight:400">· dùng đặt tên ảnh/video</span></div>
+            <input class="inp" id="trk_mdate" type="date" value="${new Date().toLocaleDateString('sv-SE')}">
+            <div style="font-size:9px;color:var(--mu);margin-top:3px">Tên tệp trên Drive: <b>BD định kì - ngày-tháng-năm</b>. Chỉ có tác dụng khi bạn chọn ảnh/video ở các mục bên dưới.</div>
+          </div>
         </div>
       </div>
 
@@ -6143,6 +6161,7 @@ function openTrackingEdit(rowId){
                 <option value="">— chọn —</option>
                 ${THAP_LOC_OPTIONS.map(o=>`<option ${String(row[h]||'').trim().toLowerCase()===o.toLowerCase()?'selected':''}>${esc(o)}</option>`).join('')}
               </select>
+              ${bdMediaBox_(h, key)}
             </div>`).join('')}
         </div>
       </div>`:''}
@@ -6162,6 +6181,7 @@ function openTrackingEdit(rowId){
         <div class="fgrid fg2">
           <div class="iw"><div class="il">${esc(oilHeader)} <span style="color:var(--amb);font-weight:400">· KTV báo</span></div>
             <input class="inp" id="${key(oilHeader)}" type="number" step="0.01" min="0" max="50" value="${esc(cur === null ? '' : cur)}" placeholder="VD: 1.50">
+            ${bdMediaBox_(oilHeader, key)}
             <div style="font-size:9px;color:var(--mu);margin-top:3px">Chỉ nhận <b>số lít</b> (0–50).
               Đây là con số <b>phiếu xuất nhớt tự động dùng để tính</b>: đổi hôm nay thì chỉ phần giờ MỚI chạy kể từ hôm nay
               tính theo số mới, phiếu đã lập trước đó giữ nguyên — không tính lại. Mỗi lần đổi được ghi vào
@@ -6214,6 +6234,14 @@ function openTrackingEdit(rowId){
           })()}
         </div>
       </div>`:''}
+
+      <div class="fsec">
+        <div class="fsh"><div class="fsn">📎</div><div class="fst">Ảnh / video đã lưu của máy này · thư mục Drive “BDSC EGreen - Hình ảnh”</div></div>
+        <div style="padding:8px 12px">
+          <button class="btn bg-b sm" onclick="bdMediaLoad_('${esc(String(row._byLetter[COL.MA]||''))}')">Xem danh sách ảnh/video</button>
+          <div id="bdmList" style="margin-top:8px;font-size:11px"></div>
+        </div>
+      </div>
     </div>
     <div class="mf">
       <button class="btn bg-gr" onclick="closeOv()">Hủy</button>
@@ -6221,6 +6249,8 @@ function openTrackingEdit(rowId){
     </div>
   `);
   window._trackingKeys = { hE, timeHeaders, oilHeader, oilNormHeader, towerHeaders, key };
+  window._trackingMedia = [].concat(timeHeaders || [], towerHeaders || [], oilHeader ? [oilHeader] : []);
+  window._zaloSel = {}; window._zaloList = {};      // V812: mỗi lần mở form là một lượt chọn mới
   // Draft persistence
   const dk = 'tracking:'+rowId;
   const allFields = [];
@@ -6260,7 +6290,15 @@ async function saveTracking(rowId){
     toast('Ô định mức hao nhớt chỉ nhận số lít lớn hơn 0','err'); return;
   }
 
-  if (!Object.keys(updates).length){ closeOv(); toast('Không có thay đổi','info'); return; }
+  /* Ảnh/video chọn kèm. Gom TRƯỚC khi đóng form (đóng form là mất các ô chọn tệp). */
+  const mediaFiles = bdMediaCollect_();
+  const zaloPicks = bdZaloCollect_();
+  const mediaNgay = (($('trk_mdate') || {}).value) || '';
+  const tooBig = mediaFiles.filter(x => !/^image\//.test(x.file.type) && x.file.size > BD_MEDIA_MAX);
+  if (tooBig.length){ toast('Video "' + tooBig[0].file.name + '" lớn hơn 20 MB — cắt ngắn hoặc nén lại rồi chọn lại','err'); return; }
+  if ((mediaFiles.length || zaloPicks.length) && !mediaNgay){ toast('Chọn “Ngày thực hiện” để đặt tên ảnh/video','err'); return; }
+  const maMay = String(row._byLetter[COL.MA]||'');
+  if (!Object.keys(updates).length && !mediaFiles.length && !zaloPicks.length){ closeOv(); toast('Không có thay đổi','info'); return; }
   /* ODO GIẢM = mọi hạng mục lùi hạn. Hỏi lại ở đây vì server ghi ô Sheet 2 trước rồi mới xử lý chế độ. */
   if (hE && updates[hE] !== undefined){
     const moi = numOrNull_(updates[hE]), cu = numOrNull_(row[hE]);
@@ -6269,15 +6307,32 @@ async function saveTracking(rowId){
   }
   setStatus(true,'Đang lưu…');
   try {
-    const res = await apiPost({action:'updateTracking', row:rowId, updates, user:S.user.name});
-    if (!res.ok) throw new Error(res.error);
+    const coSo = Object.keys(updates).length > 0;
+    let res = { ok:true };
+    if (coSo){
+      res = await apiPost({action:'updateTracking', row:rowId, updates, user:S.user.name});
+      if (!res.ok) throw new Error(res.error);
+    }
     clearDraft('tracking:'+rowId);
     clearDraftContext();
     closeOv();
-    await reloadAll();
-    const em = estMsg_(res.uocTinh);
-    toast(`✓ Đã cập nhật ${Object.keys(updates).length} trường` + (em.text && !em.warn ? ' · ' + em.text : ''),'ok');
-    if (em.text && em.warn) alert(`Đã lưu.\n\nNhưng điện phát ước tính CHƯA được ghi:\n${em.text}`);
+    if (coSo){
+      await reloadAll();
+      const em = estMsg_(res.uocTinh);
+      toast(`✓ Đã cập nhật ${Object.keys(updates).length} trường` + (em.text && !em.warn ? ' · ' + em.text : ''),'ok');
+      if (em.text && em.warn) alert(`Đã lưu.\n\nNhưng điện phát ước tính CHƯA được ghi:\n${em.text}`);
+    }
+    /* Số giờ đã nằm an toàn trên Sheet rồi mới tải ảnh/video: ảnh lỗi không làm mất số giờ. */
+    if (mediaFiles.length){
+      const up = await bdMediaUploadAll_(maMay, mediaFiles, mediaNgay);
+      if (!up.fails.length) toast(`✓ Đã lưu ${up.ok} ảnh/video vào thư mục ${maMay} trên Drive`,'ok');
+    }
+    /* Ảnh/video lấy từ nhóm Zalo: máy chủ tải về Drive sau khi số giờ và ảnh chọn từ máy đã lưu xong. */
+    if (zaloPicks.length){
+      const zr = await bdZaloAttachAll_(maMay, zaloPicks, mediaNgay);
+      window._zaloSel = {}; window._zaloList = {};
+      if (!zr.fails.length) toast(`✓ Đã lấy ${zr.ok} ảnh/video từ nhóm Zalo vào thư mục ${maMay} trên Drive`,'ok');
+    }
   } catch(e){ toast('Lỗi: '+e.message,'err'); setStatus(false,'❌ '+e.message,true); }
 }
 
@@ -12013,7 +12068,7 @@ function zaloViewTrangThai_(){
   const tok = c.token || {};
   const vaiTro = c.vaiTroApp || 'SHARED_APP';
   const canhBaoVaiTro = vaiTro === 'SHARED_APP'
-    ? `<div class="b ba" title="Dùng chung App với Zalo chấm công nên hệ thống KHÔNG tự làm mới token, tránh giết phiên của bên đó">
+    ? `<div class="b ba" title="Đang dùng chung App Zalo với hệ thống khác nên web KHÔNG tự làm mới token, tránh giết phiên của bên kia">
          ⚠ Dùng chung App — token phải dán tay</div>`
     : `<div class="b bg">App riêng — tự làm mới token</div>`;
 
@@ -12490,13 +12545,13 @@ function zaloOpenCfg(){
       <div class="note" style="font-size:11px;margin-bottom:10px">
         <b>Vai trò App quyết định mọi thứ.</b><br>
         · <b>App riêng</b>: hệ thống tự làm mới token, webhook trỏ thẳng vào web app này.
-          Zalo chấm công không liên quan gì.<br>
+          Không đụng tới ứng dụng Zalo nào khác.<br>
         · <b>Dùng chung App</b>: hệ thống <b>không</b> tự làm mới token (nếu làm mới sẽ giết phiên
-          của Zalo chấm công — refresh token của Zalo xoay vòng). Phải dán access token thủ công,
+          của ứng dụng Zalo đang dùng chung — refresh token của Zalo xoay vòng). Phải dán access token thủ công,
           token sống ~1 giờ. Chỉ hợp để chạy thử.
       </div>
       <label>Vai trò App<select id="c-role" class="inp">
-        <option value="SHARED_APP" ${own?'':'selected'}>Dùng chung App với Zalo chấm công (an toàn, không tự refresh)</option>
+        <option value="SHARED_APP" ${own?'':'selected'}>Dùng chung App với hệ thống khác (an toàn, không tự refresh)</option>
         <option value="OWN_APP" ${own?'selected':''}>App Zalo riêng cho hệ thống này (khuyên dùng)</option>
       </select></label>
       <div class="grid2" style="margin-top:8px">
@@ -12739,7 +12794,7 @@ function pageTitle_(p){
     efficiency:'Hiệu quả vận hành', master:'Danh sách &amp; Định mức máy', spec:'Hạng mục bảo dưỡng',
     stock:'Kho vật tư tại trại', matcost:'Chi phí vật tư', sim:'Theo dõi SIM', alarm:'Cảnh báo máy',
     vtcat:'Danh mục vật tư', users:'Người dùng &amp; Phân quyền',
-    zalo:'Zalo &amp; KTV phụ trách' })[p] || 'Đang tải';
+    zalo:'Zalo &amp; KTV phụ trách', rpt:'Báo cáo tháng' })[p] || 'Đang tải';
 }
 
 /* ============================================================
@@ -13024,6 +13079,295 @@ function qItems_(onlyHour){
                  theoGio:String(r['Theo giờ']||'').toUpperCase() !== 'FALSE',
                  nhom:String(r['Nhóm']||'').trim() }))
     .filter(v => v.vt && v.ten);
+}
+
+/**
+ * CỘT CỦA TRANG "KHO VẬT TƯ GỬI TẠI TRẠI": thứ tự như Sheet 10 nhưng cột NHỚT được đưa lên
+ * NGAY TRƯỚC BUGI (nhớt là thứ người cấp hàng cần nhìn đầu tiên). Chỉ đổi cách HIỂN THỊ ở trang
+ * này — không đụng Sheet 10/11/14 và các bảng khác (định mức, phiếu…) vẫn theo Sheet 10.
+ * Không tìm thấy Nhớt hoặc Bugi thì trả nguyên thứ tự cũ.
+ */
+function qStockCols_(){
+  const items = qItems_(false).slice();
+  const nm = v => String(v.ten || '').normalize('NFC').trim().toLowerCase();
+  const iN = items.findIndex(v => v.vt === 'VT-NHOT' || nm(v) === 'nhớt');
+  const iB = items.findIndex(v => v.vt === 'VT-BUGI' || nm(v) === 'bugi');
+  if (iN < 0 || iB < 0 || iN === iB) return items;
+  const nhot = items.splice(iN, 1)[0];
+  const at = items.findIndex(v => v.vt === 'VT-BUGI' || nm(v) === 'bugi');
+  items.splice(at, 0, nhot);
+  return items;
+}
+
+/* ============================================================================
+ *  ẢNH / VIDEO MINH CHỨNG BẢO DƯỠNG ĐỊNH KỲ  (form "Cập nhật theo dõi bảo dưỡng")
+ * ----------------------------------------------------------------------------
+ *  Mỗi hạng mục có ô chọn ảnh/video. Bấm Lưu: số giờ ghi trước (như cũ), rồi ảnh/video đi lên
+ *  Drive "BDSC EGreen - Hình ảnh / <mã máy> / BD định kì - dd-mm-yyyy". Server: BAODUONG.gs mục 11.
+ *  · Ảnh lớn được thu nhỏ ngay trên máy (cạnh dài 1920px, JPEG) — ảnh điện thoại 6–10 MB còn ~300 KB.
+ *  · Video không nén được trong trình duyệt → giới hạn 20 MB/tệp (clip ngắn).
+ *  · Gửi từng gói ~1 MB; gói lỗi thử lại 1 lần. Một tệp lỗi không làm hỏng các tệp khác, và số giờ đã
+ *    lưu từ trước KHÔNG bị ảnh hưởng.
+ * ========================================================================== */
+const BD_MEDIA_MAX = 20 * 1024 * 1024;
+const BD_MEDIA_CHUNK = 1400000;      // ký tự base64 mỗi gói — chia hết cho 4
+
+function bdMediaBox_(h, key){
+  const k = key(h);
+  return `<div style="margin-top:6px">
+    <label style="font-size:10px;color:var(--mu);display:block;margin-bottom:2px">📎 Ảnh / video minh chứng cho mục này (không bắt buộc)</label>
+    <input type="file" id="${k}__f" accept="image/*,video/*" multiple onchange="bdMediaPick_('${k}')" style="font-size:11px;max-width:100%">
+    <div id="${k}__n" style="font-size:10px;color:var(--mu);margin-top:2px"></div>
+    <button type="button" class="btn bg-b sm" style="margin-top:4px" onclick="bdZaloOpen_('${k}')">📥 Lấy ảnh/video từ nhóm Zalo</button>
+    <div id="${k}__zs" style="font-size:10px;color:var(--grn,#0d6e3f);margin-top:2px"></div>
+    <div id="${k}__z" style="display:none;margin-top:4px;border:1px solid var(--bd,#d0d7de);border-radius:6px;padding:6px;background:#fff"></div>
+  </div>`;
+}
+function bdMediaPick_(k){
+  const el = $(k + '__f'), n = $(k + '__n'); if (!el || !n) return;
+  const fs = Array.prototype.slice.call(el.files || []);
+  const bad = fs.filter(f => !/^image\//.test(f.type) && f.size > BD_MEDIA_MAX);
+  n.innerHTML = fs.map(f => esc(f.name) + ' (' + (f.size / 1048576).toFixed(1) + ' MB)').join('<br>')
+    + (bad.length ? '<br><span style="color:var(--red);font-weight:600">Video lớn hơn 20 MB sẽ không tải lên được — cắt ngắn hoặc nén lại.</span>' : '');
+}
+/** Gom các tệp đã chọn: [{h, file}] — h là tên cột của hạng mục (đi kèm vào mô tả tệp trên Drive). */
+function bdMediaCollect_(){
+  const out = [], kf = (window._trackingKeys || {}).key;
+  if (!kf) return out;
+  (window._trackingMedia || []).forEach(h => {
+    const el = $(kf(h) + '__f'); if (!el || !el.files) return;
+    Array.prototype.forEach.call(el.files, f => out.push({ h: h, file: f }));
+  });
+  return out;
+}
+/* ------------------------------------------------------------------------------------------------------------
+ *  LẤY ẢNH / VIDEO TỪ NHÓM ZALO « EGREEN BAO CAO VAN HANH_BDSC »  (V812)
+ *  Bấm nút ở từng hạng mục → hiện ảnh/video mới nhất trong nhóm → tick → khi bấm Lưu, máy chủ tải tệp từ Zalo về thư mục Drive của máy
+ *  (BAODUONG.gs mục 11b). Số giờ được lưu trước như cũ. Trình duyệt chỉ gửi MÃ tin, không gửi đường dẫn tệp.
+ * ------------------------------------------------------------------------------------------------------------ */
+window._zaloSel = window._zaloSel || {};      // { k: { mid: {kind, tu, luc} } }
+window._zaloList = window._zaloList || {};    // { k: {list, next} }
+async function bdZaloOpen_(k, more){
+  const box = $(k + '__z'); if (!box) return;
+  if (!more && box.style.display !== 'none'){ box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  if (!more) box.innerHTML = 'Đang đọc nhóm Zalo…';
+  let d;
+  try { d = await apiPost({ action:'bdMediaZaloList', offset: more ? (window._zaloList[k] || {}).next || 0 : 0 }); }
+  catch (e){ d = { ok:false, error:e.message }; }
+  if (!d || !d.ok){ box.innerHTML = '<span style="color:var(--red)">' + esc((d && d.error) || 'Không đọc được nhóm Zalo') + '</span>'; return; }
+  const prev = more ? ((window._zaloList[k] || {}).list || []) : [];
+  window._zaloList[k] = { list: prev.concat(d.list || []), next: d.next };
+  bdZaloRender_(k);
+}
+function bdZaloRender_(k){
+  const box = $(k + '__z'); if (!box) return;
+  const st = window._zaloList[k] || { list: [], next: null }, sel = window._zaloSel[k] || {};
+  if (!st.list.length){
+    box.innerHTML = 'Chưa thấy ảnh/video nào trong các tin gần đây của nhóm.' + (st.next != null ? ' <button type="button" class="btn bg-gr sm" onclick="bdZaloOpen_(\'' + k + '\',true)">Xem tin cũ hơn</button>' : '');
+    return;
+  }
+  box.innerHTML = '<div style="display:flex;flex-wrap:wrap;gap:6px">' + st.list.map(m => {
+    const on = !!sel[m.id], can = m.coTep;
+    const pic = m.thumb
+      ? `<img src="${esc(m.thumb)}" referrerpolicy="no-referrer" style="width:84px;height:84px;object-fit:cover;border-radius:4px;display:block">`
+      : `<div style="width:84px;height:84px;border-radius:4px;background:#eef2f5;display:flex;align-items:center;justify-content:center;font-size:26px">${m.kind === 'video' ? '🎬' : '🖼'}</div>`;
+    return `<label style="width:90px;font-size:9px;line-height:1.25;cursor:${can ? 'pointer' : 'not-allowed'};opacity:${can ? 1 : .45};${on ? 'outline:2px solid #0d6e3f;outline-offset:1px;border-radius:4px' : ''}">
+      ${pic}
+      <input type="checkbox" ${on ? 'checked' : ''} ${can ? '' : 'disabled'} onchange="bdZaloToggle_('${k}','${esc(m.id).replace(/'/g, '')}',this.checked)">
+      ${m.kind === 'video' ? '🎬' : '🖼'} ${esc(m.luc)}<br><b>${esc(m.tu)}</b>${m.ghiChu ? '<br><span style="color:var(--mu)">' + esc(m.ghiChu.slice(0, 40)) + '</span>' : ''}</label>`;
+  }).join('') + '</div>'
+    + (st.next != null ? '<div style="margin-top:6px"><button type="button" class="btn bg-gr sm" onclick="bdZaloOpen_(\'' + k + '\',true)">Xem tin cũ hơn</button></div>' : '');
+}
+function bdZaloToggle_(k, mid, on){
+  const st = window._zaloList[k] || { list: [] }, m = st.list.filter(x => String(x.id) === String(mid))[0]; if (!m) return;
+  const sel = window._zaloSel[k] = window._zaloSel[k] || {};
+  if (on) sel[m.id] = { kind: m.kind, tu: m.tu, luc: m.luc }; else delete sel[m.id];
+  const n = Object.keys(sel).length, s = $(k + '__zs');
+  if (s) s.textContent = n ? '✓ Đã chọn ' + n + ' tệp từ Zalo — sẽ tải về Drive khi bấm Lưu' : '';
+  bdZaloRender_(k);
+}
+/** [{h, mid, kind}] — các tệp Zalo đã tick ở mọi hạng mục của form đang mở. */
+function bdZaloCollect_(){
+  const out = [], kf = (window._trackingKeys || {}).key; if (!kf) return out;
+  (window._trackingMedia || []).forEach(h => {
+    const sel = window._zaloSel[kf(h)] || {};
+    Object.keys(sel).forEach(mid => out.push({ h: h, mid: mid, kind: sel[mid].kind }));
+  });
+  return out;
+}
+async function bdZaloAttachAll_(code, picks, ngay){
+  let ok = 0; const fails = [];
+  for (let i = 0; i < picks.length; i += 6){
+    const part = picks.slice(i, i + 6);
+    setStatus(true, 'Đang lấy ảnh/video từ Zalo ' + Math.min(i + 6, picks.length) + '/' + picks.length + '…');
+    let r;
+    try { r = await apiPost({ action:'bdMediaZaloAttach', maCode: code, ngay: ngay, items: part.map(p => ({ mid: p.mid, hangMuc: p.h })), user: S.user.name }); }
+    catch (e){ r = { ok:false, error:e.message, fails: [e.message] }; }
+    if (r && typeof r.saved === 'number') ok += r.saved;
+    if (r && r.fails && r.fails.length) r.fails.forEach(f => fails.push(f)); else if (!r || !r.ok) fails.push((r && r.error) || 'lỗi');
+  }
+  setStatus(false, fails.length ? '⚠ Zalo: ' + ok + ' tệp xong, ' + fails.length + ' lỗi' : '✓ Đã lấy ' + ok + ' ảnh/video từ Zalo vào Drive', !!fails.length);
+  if (fails.length) alert('Có ' + fails.length + ' tệp từ Zalo chưa lưu được (số giờ bảo dưỡng đã lưu bình thường):\n\n' + fails.join('\n') + '\n\nTệp Zalo có thể đã hết hạn — nhờ người gửi gửi lại, hoặc chọn từ máy.');
+  return { ok, fails };
+}
+function bdFileToB64_(blob){
+  return new Promise((ok, err) => {
+    const r = new FileReader();
+    r.onload = () => ok(String(r.result).split(',')[1] || '');
+    r.onerror = () => err(new Error('Không đọc được tệp'));
+    r.readAsDataURL(blob);
+  });
+}
+async function bdShrinkImage_(file){
+  if (!/^image\//.test(file.type) || /gif|svg/.test(file.type) || file.size < 900 * 1024) return file;
+  try {
+    const bmp = await createImageBitmap(file);
+    const k = Math.min(1, 1920 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    const b = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.82));
+    return (b && b.size < file.size) ? new File([b], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' }) : file;
+  } catch (e){ return file; }       // trình duyệt không đọc được định dạng (vd HEIC) → gửi nguyên bản
+}
+async function bdPost2_(body){
+  let r = null;
+  for (let t = 0; t < 2; t++){
+    try { r = await apiPost(body); if (r && r.ok) return r; }
+    catch (e){ r = { ok:false, error: e.message }; }
+  }
+  return r || { ok:false, error:'Không gửi được' };
+}
+async function bdMediaUploadOne_(code, hangMuc, file0, ngay, onProg){
+  const file = await bdShrinkImage_(file0);
+  if (file.size > BD_MEDIA_MAX) throw new Error('lớn hơn 20 MB — cắt ngắn hoặc nén rồi gửi lại');
+  const b64 = await bdFileToB64_(file);
+  const total = Math.max(1, Math.ceil(b64.length / BD_MEDIA_CHUNK));
+  const uploadId = 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  for (let i = 0; i < total; i++){
+    const r = await bdPost2_({ action:'bdMediaChunk', uploadId, idx:i, total, data: b64.slice(i * BD_MEDIA_CHUNK, (i + 1) * BD_MEDIA_CHUNK), user:S.user.name });
+    if (!r.ok) throw new Error(r.error || ('gói ' + (i + 1) + '/' + total + ' lỗi'));
+    if (onProg) onProg(i + 1, total);
+  }
+  const ext = (/\.[A-Za-z0-9]{1,5}$/.exec(file.name) || [''])[0].toLowerCase();
+  const r = await bdPost2_({ action:'bdMediaFinish', uploadId, total, maCode:code, hangMuc, ngay, mime:file.type || '', ext, goc:file0.name, user:S.user.name });
+  if (!r.ok) throw new Error(r.error || 'ghép tệp lỗi');
+  return r;
+}
+async function bdMediaUploadAll_(code, files, ngay){
+  let ok = 0; const fails = [];
+  for (let i = 0; i < files.length; i++){
+    const f = files[i];
+    setStatus(true, 'Đang tải ảnh/video ' + (i + 1) + '/' + files.length + '…');
+    try {
+      await bdMediaUploadOne_(code, f.h, f.file, ngay, (a, b) => setStatus(true, 'Đang tải ảnh/video ' + (i + 1) + '/' + files.length + ' · gói ' + a + '/' + b + '…'));
+      ok++;
+    } catch (e){ fails.push(f.file.name + ': ' + e.message); }
+  }
+  setStatus(false, fails.length ? '⚠ Ảnh/video: ' + ok + ' tệp xong, ' + fails.length + ' lỗi' : '✓ Đã tải ' + ok + ' ảnh/video lên Drive', !!fails.length);
+  if (fails.length) alert('Có ' + fails.length + ' tệp chưa tải lên được (số giờ bảo dưỡng đã lưu bình thường):\n\n' + fails.join('\n') + '\n\nMở lại "Cập nhật theo dõi bảo dưỡng" của máy này để chọn và tải lại các tệp đó.');
+  return { ok, fails };
+}
+async function bdMediaLoad_(code){
+  const box = $('bdmList'); if (!box) return;
+  box.innerHTML = 'Đang tải danh sách…';
+  const d = await apiPost({ action:'bdMediaList', maCode:code });
+  if (!d || !d.ok){ box.innerHTML = '<span style="color:var(--red)">' + esc((d && d.error) || 'Lỗi') + '</span>'; return; }
+  if (!d.files.length){ box.innerHTML = 'Máy này chưa có ảnh/video nào.'; return; }
+  box.innerHTML = '<table style="width:100%"><thead><tr><th>Tệp</th><th>Hạng mục</th><th>Ngày</th><th>Người tải</th></tr></thead><tbody>'
+    + d.files.map(f => `<tr><td><a href="${esc(f.url)}" target="_blank" rel="noopener">${/^video\//.test(f.mime) ? '🎬' : '🖼'} ${esc(f.name)}</a></td>
+        <td>${esc(f.hangMuc)}</td><td>${esc(f.ngay || f.taoLuc.slice(0, 10))}</td><td>${esc(f.nguoi)}</td></tr>`).join('')
+    + '</tbody></table>'
+    + (d.folderUrl ? `<div style="margin-top:6px"><a href="${esc(d.folderUrl)}" target="_blank" rel="noopener">Mở thư mục ${esc(code)} trên Drive ↗</a>
+        <span style="color:var(--mu)"> · cần quyền xem thư mục Drive</span></div>` : '');
+}
+
+/* ============================================================================
+ *  TRANG BÁO CÁO THÁNG — chọn và đọc ngay trên web, không cần vào Drive
+ * ----------------------------------------------------------------------------
+ *  Server (BAOCAOTHANG.gs mục RPT) lập 3 báo cáo mỗi ngày 25 lúc ~6h sáng, lưu PDF vào Drive
+ *  "Báo cáo tháng - EGReen" và giữ bản HTML để trang này hiển thị. Báo cáo không có đơn giá/tiền.
+ * ========================================================================== */
+const RPT = { loaded:false, loading:false, list:[], last:null, lich:false, folderUrl:'', err:'', kind:'' };
+const RPT_KIND_LBL = { TUANTHU:'Tuân thủ thay thế vật tư', TONKHO:'Tồn kho tại trại', SOSANH:'So sánh các tháng' };
+
+async function ensureRpt_(force){
+  if (RPT.loading || (RPT.loaded && !force)) return;
+  RPT.loading = true; RPT.err = '';
+  try {
+    const d = await apiPost({ action:'rptList' });
+    if (d && d.ok){ RPT.list = d.list || []; RPT.last = d.last || null; RPT.lich = !!d.lich; RPT.folderUrl = d.folderUrl || ''; RPT.loaded = true; }
+    else RPT.err = (d && d.error) || 'Không tải được danh sách báo cáo';
+  } catch (e){ RPT.err = e.message; }
+  RPT.loading = false;
+  if (document.getElementById('pg-rpt') && document.getElementById('pg-rpt').classList.contains('on')) renderPage('rpt');
+}
+function viewRpt(){
+  const dmy = iso => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || ''); return m ? m[3] + '/' + m[2] + '/' + m[1] : (iso || ''); };
+  const chips = [['', 'Tất cả']].concat(Object.keys(RPT_KIND_LBL).map(k => [k, RPT_KIND_LBL[k]]))
+    .map(c => `<button class="fchip ${RPT.kind === c[0] ? 'on' : ''}" onclick="RPT.kind='${c[0]}';renderPage('rpt')">${esc(c[1])}</button>`).join('');
+  const list = RPT.list.filter(x => !RPT.kind || x.kind === RPT.kind);
+  const last = RPT.last
+    ? (RPT.last.ok === false
+        ? `<div class="msg" style="border-left:3px solid var(--red);background:#fef2f2;color:#7f1d1d">⚠ Lần lập gần nhất (${esc(RPT.last.luc)}) <b>bị lỗi</b>: ${esc(RPT.last.loi || '')}</div>`
+        : `<div class="msg">Lần lập gần nhất: <b>${esc(RPT.last.luc)}</b> · ${esc(RPT.last.nguon || '')}${RPT.last.nguoi ? ' · ' + esc(RPT.last.nguoi) : ''}</div>`)
+    : '';
+  const lich = RPT.lich
+    ? '<span class="b bg">✓ Đã cài lịch tự động: khoảng 6h sáng ngày 25 hằng tháng</span>'
+    : '<span class="b ba">⚠ Chưa cài lịch tự động</span>';
+  const rows = list.map(x => `<tr>
+      <td style="white-space:nowrap">${dmy(x.lap)}</td>
+      <td><b>${esc(x.title)}</b>${x.daDu ? '' : ' <span class="b ba">giữa kỳ</span>'}</td>
+      <td>tháng ${esc(String(x.thang || '').slice(5, 7))}/${esc(String(x.thang || '').slice(0, 4))}</td>
+      <td style="white-space:nowrap"><button class="btn bg-b sm" onclick="rptOpen_('${esc(x.id)}')">👁 Xem</button>
+        ${x.pdfUrl ? `<a class="btn bg-gr sm" href="${esc(x.pdfUrl)}" target="_blank" rel="noopener" title="Bản PDF trên Drive — cần quyền xem thư mục">PDF ↗</a>` : ''}</td></tr>`).join('');
+  return `
+    <div class="ph"><h1>Báo cáo tháng</h1>
+      <p>3 báo cáo tự lập mỗi ngày 25: kiểm soát tuân thủ thay thế vật tư tiêu hao · tồn kho vật tư tại trại · so sánh các tháng. Không có đơn giá, tiền.</p></div>
+    <div class="msg" style="margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      ${lich}
+      ${S.perm.editData ? '<button class="btn bg-g sm" onclick="rptRun_()">▶ Lập báo cáo ngay</button>' : ''}
+      ${(S.perm.admin && !RPT.lich) ? '<button class="btn bg-b sm" onclick="rptInstall_()">⏰ Cài lịch 6h sáng ngày 25</button>' : ''}
+      <button class="btn bg-gr sm" onclick="ensureRpt_(true)">↻ Tải lại</button>
+      ${RPT.folderUrl ? `<a class="btn bg-gr sm" href="${esc(RPT.folderUrl)}" target="_blank" rel="noopener">Thư mục Drive ↗</a>` : ''}
+    </div>
+    ${last}
+    <div class="msg" style="margin-bottom:10px">${chips}</div>
+    ${RPT.loading && !RPT.loaded ? '<div class="msg">Đang tải danh sách báo cáo…</div>'
+      : RPT.err ? `<div class="msg" style="color:var(--red)">${esc(RPT.err)}</div>`
+      : !list.length ? '<div class="msg">Chưa có báo cáo nào. Bấm “Lập báo cáo ngay” để tạo bộ đầu tiên, hoặc chờ lịch tự động.</div>'
+      : `<div class="tw"><table><thead><tr><th>Ngày lập</th><th>Báo cáo</th><th>Kỳ</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`}
+  `;
+}
+async function rptOpen_(id){
+  toast('Đang mở báo cáo…', 'info');
+  const d = await apiPost({ action:'rptGet', id });
+  if (!d || !d.ok){ toast((d && d.error) || 'Không mở được báo cáo', 'err'); return; }
+  openOv(`
+    <div class="mh"><div><h2>${esc(d.title)}</h2></div><button class="mcl" onclick="closeOv()">✕</button></div>
+    <div class="mb" style="padding:0">
+      <iframe id="rptFrame" sandbox="allow-same-origin allow-modals" srcdoc="${esc(d.html)}" style="width:100%;height:68vh;border:0;background:#fff"></iframe>
+    </div>
+    <div class="mf">
+      ${d.pdfUrl ? `<a class="btn bg-gr" href="${esc(d.pdfUrl)}" target="_blank" rel="noopener">PDF trên Drive ↗</a>` : ''}
+      <button class="btn bg-b" onclick="try{document.getElementById('rptFrame').contentWindow.print()}catch(e){toast('Trình duyệt không cho in từ đây — dùng bản PDF','err')}">🖨 In</button>
+      <button class="btn bg-gr" onclick="closeOv()">Đóng</button>
+    </div>`);
+}
+async function rptRun_(){
+  if (!confirm('Lập ngay 3 báo cáo tháng?\n\nMất khoảng nửa phút. Báo cáo lập cùng ngày sẽ thay bản cùng tên đã có.\nẢnh chụp số liệu hôm nay cũng được ghi vào Sheet 41 để các tháng sau so sánh.')) return;
+  const d = await apiPost({ action:'rptRun', user:S.user.name });
+  if (!d || !d.ok){ toast((d && d.error) || 'Lập báo cáo lỗi', 'err'); return; }
+  toast('✓ Đã lập ' + d.files.length + ' báo cáo', 'ok');
+  ensureRpt_(true);
+}
+async function rptInstall_(){
+  if (!confirm('Cài lịch tự động lập báo cáo: ngày 25 hằng tháng, khoảng 6h sáng?')) return;
+  const d = await apiPost({ action:'rptInstall', user:S.user.name });
+  if (!d || !d.ok){ toast((d && d.error) || 'Cài lịch lỗi', 'err'); return; }
+  toast('✓ ' + (d.msg || 'Đã cài lịch'), 'ok');
+  ensureRpt_(true);
 }
 
 /** Tải dữ liệu QLVT. Gọi sau reloadAll() — CỐ Ý tách riêng request để nếu module
@@ -13474,7 +13818,7 @@ async function dongBoChay(chiSoat){
 
 /** Tổng toàn hệ thống theo từng loại vật tư — đọc thẳng bảng tồn, không tính lại. */
 function stockTotals_(rows){
-  const items = qItems_(false);
+  const items = qStockCols_();     // CÙNG thứ tự cột với bảng kho (Nhớt trước Bugi) — tfoot/ô tổng phải thẳng hàng
   return items.map(v => {
     let sl = 0, tien = 0, nMay = 0, thieu = 0;
     rows.forEach(r => {
@@ -13549,7 +13893,7 @@ function qTrangThai_(r){
 }
 
 function viewStockOnHand_(){
-  const items = qItems_(false);
+  const items = qStockCols_();
   const q = (Q.f.stock||'').toLowerCase().trim();
   const all = Q.stock.rows || [];
 
