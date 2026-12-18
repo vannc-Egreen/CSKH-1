@@ -420,11 +420,8 @@ body.ro .rochip{display:inline-flex}
       <div class="nitem" data-page="analysis" onclick="nav('analysis')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>Phân tích
       </div>
-      <div class="nitem" data-page="monthly" onclick="nav('monthly')">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/><path d="M8 15h2M14 15h2"/></svg>Tổng kết hiệu quả tháng<span class="nbadge rd" id="nb-monthly">0</span>
-      </div>
-      <div class="nitem" data-page="report" onclick="nav('report')">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>Báo cáo tổng hợp<span class="nbadge rd" id="nb-report">0</span>
+      <div class="nitem" data-page="report" onclick="nav('report')" title="Tổng kết hiệu quả tháng · Báo cáo tổng hợp (xuất Word) · Báo cáo tháng tự lập (PDF)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>Báo cáo<span class="nbadge rd" id="nb-monthly">0</span>
       </div>
 
       <div class="nsec">Vận hành</div>
@@ -452,9 +449,6 @@ body.ro .rochip{display:inline-flex}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>Cảnh báo máy<span class="nbadge rd" id="nb-alarm">0</span>
       </div>
 
-      <div class="nitem" data-page="rpt" onclick="nav('rpt')">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>Báo cáo tháng
-      </div>
 
       <div class="nsec">Danh mục</div>
       <div class="nitem" data-page="vtcat" onclick="nav('vtcat')">
@@ -1939,7 +1933,8 @@ function nav(page){
   /* "Bộ đếm bảo dưỡng" đã gộp vào "Theo dõi bảo dưỡng" thành tab thứ 2. Giữ lối vào cũ để
    * mọi nút/link đang trỏ tới 'bdcounter' ở nơi khác trong app vẫn chạy, không phải sửa lan. */
   if (page === 'bdcounter'){ S.filters.trackingTab = 'counter'; page = 'tracking'; }
-  document.querySelectorAll('.nitem').forEach(n => n.classList.toggle('on', n.dataset.page===page));
+  const hubPage_ = (page === 'monthly' || page === 'rpt') ? 'report' : page;     // 3 tab báo cáo dùng chung 1 mục trên sidebar
+  document.querySelectorAll('.nitem').forEach(n => n.classList.toggle('on', n.dataset.page===hubPage_));
   document.querySelectorAll('.page').forEach(p => p.classList.remove('on'));
   const el = $('pg-'+page); if (!el) return;
   el.classList.add('on');
@@ -4046,10 +4041,28 @@ function viewAnalysisBody_(){
  *  nhưng vẫn DÙNG CHUNG bộ lọc của trang Phân tích (S.filters.analysis) để 2 trang
  *  luôn nói về cùng một tập máy — chuyển qua lại không phải chọn lại bộ lọc.
  * ========================================================================== */
+/* ============================================================================
+ *  MỤC « BÁO CÁO » — 3 tab dùng chung 1 mục trên sidebar
+ *    ① Tổng kết hiệu quả tháng  = số đã chốt (Sheet 9) để xem, lọc, đối chiếu công tơ
+ *    ② Báo cáo tổng hợp         = báo cáo theo chủ đề lập tại chỗ, xuất Word
+ *    ③ Báo cáo tháng tự lập     = bộ báo cáo lập tự động ngày 25 (PDF), gồm sự cố & hiệu quả sửa chữa
+ *  Ba trang vẫn giữ nguyên mã trang cũ (monthly / report / rpt) để mọi link, nút và dữ liệu đang chạy không đổi.
+ * ========================================================================== */
+function rptHubBar_(active){
+  let nm = 0, nr = 0;
+  try { nm = computeMeterMismatch_().length; } catch(e){}
+  try { const d = rpVatTu_(); nr = d.keodai.length + d.quahan.length + d.thieuVT.length; } catch(e){}
+  const t = (id, nhan, n) => '<button class="fchip ' + (active === id ? 'on' : '') + '" onclick="nav(\'' + id + '\')">' + nhan
+    + (n > 0 ? ' <span class="nbadge rd" style="margin-left:4px">' + n + '</span>' : '') + '</button>';
+  return '<div class="msf" style="margin-bottom:10px"><div class="msg">'
+    + t('monthly', '① Tổng kết hiệu quả tháng', nm) + t('report', '② Báo cáo tổng hợp · xuất Word', nr) + t('rpt', '③ Báo cáo tháng tự lập · PDF', 0)
+    + '</div><div style="font-size:11px;color:var(--mu);margin:4px 2px 0">① số đã chốt để xem và đối chiếu · ② báo cáo theo chủ đề, xuất file Word · ③ bộ báo cáo tự lập ngày 25 hằng tháng (có sự cố &amp; hiệu quả sửa chữa)</div></div>';
+}
+
 function viewMonthly(){
   const model = buildMonthlyModel_();
   const machines = applyMonthlyFilters_(model.machines);
-  return `
+  return rptHubBar_('monthly') + `
     <div class="ph">
       <h1>Tổng kết hiệu quả tháng</h1>
       <p>Số liệu Sheet 9 · ${machines.length}/${model.machines.length} máy theo bộ lọc ·
@@ -13290,7 +13303,7 @@ async function bdMediaLoad_(code){
  *  "Báo cáo tháng - EGReen" và giữ bản HTML để trang này hiển thị. Báo cáo không có đơn giá/tiền.
  * ========================================================================== */
 const RPT = { loaded:false, loading:false, list:[], last:null, lich:false, folderUrl:'', err:'', kind:'' };
-const RPT_KIND_LBL = { TUANTHU:'Tuân thủ thay thế vật tư', TONKHO:'Tồn kho tại trại', SOSANH:'So sánh các tháng' };
+const RPT_KIND_LBL = { TUANTHU:'Tuân thủ thay thế vật tư', TONKHO:'Tồn kho tại trại', SOSANH:'So sánh các tháng', SUCO:'Sự cố & hiệu quả sửa chữa' };
 
 async function ensureRpt_(force){
   if (RPT.loading || (RPT.loaded && !force)) return;
@@ -13322,12 +13335,15 @@ function viewRpt(){
       <td>tháng ${esc(String(x.thang || '').slice(5, 7))}/${esc(String(x.thang || '').slice(0, 4))}</td>
       <td style="white-space:nowrap"><button class="btn bg-b sm" onclick="rptOpen_('${esc(x.id)}')">👁 Xem</button>
         ${x.pdfUrl ? `<a class="btn bg-gr sm" href="${esc(x.pdfUrl)}" target="_blank" rel="noopener" title="Bản PDF trên Drive — cần quyền xem thư mục">PDF ↗</a>` : ''}</td></tr>`).join('');
-  return `
-    <div class="ph"><h1>Báo cáo tháng</h1>
-      <p>3 báo cáo tự lập mỗi ngày 25: kiểm soát tuân thủ thay thế vật tư tiêu hao · tồn kho vật tư tại trại · so sánh các tháng. Không có đơn giá, tiền.</p></div>
+  return rptHubBar_('rpt') + `
+    <div class="ph"><h1>Báo cáo tháng tự lập</h1>
+      <p>4 báo cáo tự lập mỗi ngày 25: kiểm soát tuân thủ thay thế vật tư tiêu hao · tồn kho vật tư tại trại · so sánh các tháng · sự cố &amp; hiệu quả sửa chữa (hiện tượng, đã xử lý chưa, mất bao lâu, ai xử lý). Không có đơn giá, tiền.</p></div>
     <div class="msg" style="margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
       ${lich}
       ${S.perm.editData ? '<button class="btn bg-g sm" onclick="rptRun_()">▶ Lập báo cáo ngay</button>' : ''}
+      ${S.perm.editData ? `<span style="display:inline-flex;gap:4px;align-items:center;border-left:1px solid var(--bd,#d1d5db);padding-left:8px">
+        <input type="month" id="rptSucoM" class="inp sm" style="width:150px" value="${esc(RPT.sucoM || '')}" onchange="RPT.sucoM=this.value" title="Để trống = kỳ hiện tại (25 → hôm qua)">
+        <button class="btn bg-b sm" onclick="rptRunSuCo_()">▶ Lập báo cáo sự cố &amp; sửa chữa</button></span>` : ''}
       ${(S.perm.admin && !RPT.lich) ? '<button class="btn bg-b sm" onclick="rptInstall_()">⏰ Cài lịch 6h sáng ngày 25</button>' : ''}
       <button class="btn bg-gr sm" onclick="ensureRpt_(true)">↻ Tải lại</button>
       ${RPT.folderUrl ? `<a class="btn bg-gr sm" href="${esc(RPT.folderUrl)}" target="_blank" rel="noopener">Thư mục Drive ↗</a>` : ''}
@@ -13356,10 +13372,21 @@ async function rptOpen_(id){
     </div>`);
 }
 async function rptRun_(){
-  if (!confirm('Lập ngay 3 báo cáo tháng?\n\nMất khoảng nửa phút. Báo cáo lập cùng ngày sẽ thay bản cùng tên đã có.\nẢnh chụp số liệu hôm nay cũng được ghi vào Sheet 41 để các tháng sau so sánh.')) return;
+  if (!confirm('Lập ngay 4 báo cáo tháng?\n\nMất khoảng nửa phút. Báo cáo lập cùng ngày sẽ thay bản cùng tên đã có.\nẢnh chụp số liệu hôm nay cũng được ghi vào Sheet 41 để các tháng sau so sánh.')) return;
   const d = await apiPost({ action:'rptRun', user:S.user.name });
   if (!d || !d.ok){ toast((d && d.error) || 'Lập báo cáo lỗi', 'err'); return; }
   toast('✓ Đã lập ' + d.files.length + ' báo cáo', 'ok');
+  if (d.canhBao) toast('⚠ ' + d.canhBao, 'err');
+  ensureRpt_(true);
+}
+async function rptRunSuCo_(){
+  const m = (document.getElementById('rptSucoM') || {}).value || '';
+  if (!confirm('Lập báo cáo sự cố & hiệu quả sửa chữa cho ' + (m ? 'kỳ tháng ' + m.slice(5, 7) + '/' + m.slice(0, 4) + ' (25 tháng trước → 24 tháng này)' : 'kỳ hiện tại (từ ngày 25 gần nhất đến hôm qua)') + '?\n\nSố liệu lấy từ web BDSC. Báo cáo lập cùng ngày cho cùng kỳ sẽ thay bản đã có.')) return;
+  toast('Đang lập báo cáo…', 'info');
+  const d = await apiPost({ action:'rptRunSuCo', thang:m, user:S.user.name });
+  if (!d || !d.ok){ toast((d && d.error) || 'Lập báo cáo lỗi', 'err'); return; }
+  toast('✓ Đã lập báo cáo sự cố & sửa chữa', 'ok');
+  RPT.kind = 'SUCO';
   ensureRpt_(true);
 }
 async function rptInstall_(){
@@ -20552,7 +20579,7 @@ function viewReport(){
   const tab = RP.tab;
   const nut = (id, nhan) => '<button class="fchip '+(tab===id?'on':'')+'" onclick="rpTab(\''+id+'\')">'+nhan+'</button>';
 
-  let h = '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:10px">'
+  let h = rptHubBar_('report') + '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:10px">'
     + '<div><h2 style="margin:0">Báo cáo tổng hợp</h2>'
     + '<div style="font-size:11px;color:var(--mu);margin-top:2px">Số liệu tại thời điểm <b>'+rpE_(RP.at)+'</b>'
     + ' · mỗi báo cáo xuất riêng một file Word, đủ 5W1H, Times New Roman 13.</div></div>'
